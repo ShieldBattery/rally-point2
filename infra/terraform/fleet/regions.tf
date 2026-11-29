@@ -19,11 +19,14 @@ module "region" {
   ssm_parameter_name = local.ssm_parameter_name
   log_group_name     = local.log_group_name
 
-  repo_name         = var.repo_name
-  relay_image_tag   = var.relay_image_tag
-  cpu_architecture  = var.cpu_architecture
-  task_cpu          = var.task_cpu
-  task_memory       = var.task_memory
+  repo_name        = var.repo_name
+  relay_image_tag  = var.relay_image_tag
+  cpu_architecture = var.cpu_architecture
+  # A region's own size when it has one, otherwise the environment-wide size.
+  # The coordinator runs a single relay per region, so this is the region's
+  # whole capacity.
+  task_cpu          = try(var.region_task_sizes[each.key].cpu, var.task_cpu)
+  task_memory       = try(var.region_task_sizes[each.key].memory, var.task_memory)
   relay_port        = var.relay_port
   extra_relay_ports = var.extra_relay_ports
   container_name    = var.container_name

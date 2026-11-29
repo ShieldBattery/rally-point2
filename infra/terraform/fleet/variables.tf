@@ -38,6 +38,22 @@ variable "task_memory" {
   default     = 512
 }
 
+variable "region_task_sizes" {
+  type = map(object({
+    cpu    = number
+    memory = number
+  }))
+  description = "Per-region task sizes, keyed by coordinator region id, for regions whose load differs enough from the rest to warrant their own size. A region absent here runs task_cpu / task_memory. Each pair must be a size Fargate offers (e.g. 512/1024, 1024/2048, 2048/4096)."
+  default     = {}
+
+  # A misspelled region id would otherwise be ignored silently, leaving that
+  # region on the environment-wide size while the tfvars claims otherwise.
+  validation {
+    condition     = alltrue([for id in keys(var.region_task_sizes) : contains(keys(local.regions), id)])
+    error_message = "region_task_sizes may only name regions this environment runs (see region-catalog.json)."
+  }
+}
+
 variable "coordinator_url" {
   type        = string
   description = "Base URL of the coordinator the relays enroll with (RELAY_COORDINATOR_URL)."
