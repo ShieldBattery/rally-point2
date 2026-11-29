@@ -1,7 +1,10 @@
-//! `fetch.rs` behavior: task-limit response merging and the Docker
-//! container-stats JSON parse, including its optional-field fallbacks.
+//! `fetch.rs` behavior: task-limit response merging, when `/task` reads stop,
+//! and the Docker container-stats JSON parse, including its optional-field
+//! fallbacks.
 
-use super::super::fetch::{StatsResponse, TaskMetadataResponse};
+use super::super::fetch::{
+    StatsResponse, TaskFacts, TaskFactsProbe, TaskMetadataResponse, ZONE_EXTRA_READS,
+};
 use super::*;
 
 #[test]
@@ -166,4 +169,174 @@ fn defaults_missing_optional_fields_to_unknown_or_zero_as_appropriate() {
     let parsed: StatsResponse = serde_json::from_str(with_percpu).unwrap();
     let sample = Sample::from_stats_response(&parsed).unwrap();
     assert_eq!(sample.online_cpus, 3);
+}
+
+#[test]
+fn task_facts_carry_the_availability_zone_when_present() {
+    let parsed: TaskMetadataResponse = serde_json::from_str(
+        r#"{
+            "AvailabilityZone": "us-west-2b",
+            "Limits": { "CPU": 1, "Memory": 2048 }
+        }"#,
+    )
+    .unwrap();
+    let facts = TaskFacts::from_response(parsed);
+    assert_eq!(facts.availability_zone.as_deref(), Some("us-west-2b"));
+    assert_eq!(facts.limits.cpu_vcpus, Some(1.0));
+    assert_eq!(facts.limits.memory_mib, Some(2048.0));
+}
+
+#[test]
+fn task_facts_tolerate_a_missing_availability_zone() {
+    let parsed: TaskMetadataResponse =
+        serde_json::from_str(r#"{ "Limits": { "CPU": 1, "Memory": 2048 } }"#).unwrap();
+    let facts = TaskFacts::from_response(parsed);
+    assert_eq!(facts.availability_zone, None);
+    assert!(facts.limits.is_complete());
+}
+
+fn complete_limits() -> TaskLimits {
+    TaskLimits {
+        cpu_vcpus: Some(1.0),
+        memory_mib: Some(2048.0),
+    }
+}
+
+fn facts(limits: TaskLimits, zone: Option<&str>) -> TaskFacts {
+    TaskFacts {
+        limits,
+        availability_zone: zone.map(str::to_string),
+    }
+}
+
+#[test]
+fn the_probe_settles_at_once_when_one_read_supplies_everything() {
+    let mut probe = TaskFactsProbe::default();
+    assert!(probe.wants_read());
+    assert!(probe.take_report().is_none());
+
+    probe.record(Some(facts(complete_limits(), Some("eu-central-1a"))));
+
+    assert!(!probe.wants_read());
+    let report = probe.take_report().expect("settled facts report once");
+    assert_eq!(report.availability_zone.as_deref(), Some("eu-central-1a"));
+    assert_eq!(report.limits, complete_limits());
+    assert!(
+        probe.take_report().is_none(),
+        "the report is given only once"
+    );
+}
+
+#[test]
+fn a_zone_missing_from_the_completing_read_is_filled_by_a_later_one() {
+    let mut probe = TaskFactsProbe::default();
+    probe.record(Some(facts(complete_limits(), None)));
+
+    // The limits are known, but the line is held back while the zone may
+    // still arrive, so it is not logged without it.
+    assert!(probe.wants_read());
+    assert!(probe.take_report().is_none());
+
+    // A failed read in between spends an attempt and changes nothing else.
+    probe.record(None);
+    assert!(probe.wants_read());
+
+    probe.record(Some(facts(TaskLimits::default(), Some("us-east-1b"))));
+    assert!(!probe.wants_read());
+    let report = probe.take_report().expect("settled once the zone arrives");
+    assert_eq!(report.availability_zone.as_deref(), Some("us-east-1b"));
+    assert_eq!(report.limits, complete_limits());
+}
+
+#[test]
+fn the_probe_gives_up_on_a_zone_that_never_arrives() {
+    let mut probe = TaskFactsProbe::default();
+    probe.record(Some(facts(complete_limits(), None)));
+
+    for _ in 0..ZONE_EXTRA_READS {
+        assert!(probe.wants_read());
+        assert!(probe.take_report().is_none());
+        probe.record(Some(facts(complete_limits(), None)));
+    }
+
+    assert!(!probe.wants_read(), "zone reads are bounded");
+    let report = probe
+        .take_report()
+        .expect("reports without a zone at the bound");
+    assert_eq!(report.availability_zone, None);
+    assert_eq!(report.limits, complete_limits());
+}
+
+#[test]
+fn reads_before_the_limits_are_known_do_not_spend_zone_attempts() {
+    let mut probe = TaskFactsProbe::default();
+    // Far more failed and partial reads than the zone bound, all while the
+    // limits are still incomplete.
+    for _ in 0..(ZONE_EXTRA_READS * 3) {
+        probe.record(None);
+        probe.record(Some(facts(
+            TaskLimits {
+                cpu_vcpus: Some(1.0),
+                memory_mib: None,
+            },
+            None,
+        )));
+        assert!(probe.wants_read());
+    }
+
+    probe.record(Some(facts(complete_limits(), None)));
+    assert!(
+        probe.wants_read(),
+        "the full zone allowance remains once the limits complete",
+    );
+    assert!(probe.take_report().is_none());
+}
+
+#[test]
+fn parses_user_and_kernel_cpu_split_when_present() {
+    let json = r#"{
+        "read": "2026-07-18T00:00:20Z",
+        "preread": "2026-07-18T00:00:10Z",
+        "cpu_stats": {
+            "cpu_usage": {
+                "total_usage": 8000000000,
+                "usage_in_usermode": 5000000000,
+                "usage_in_kernelmode": 3000000000
+            }
+        },
+        "precpu_stats": {
+            "cpu_usage": {
+                "total_usage": 3000000000,
+                "usage_in_usermode": 2000000000,
+                "usage_in_kernelmode": 1000000000
+            }
+        },
+        "memory_stats": { "usage": 100, "limit": 200 }
+    }"#;
+    let parsed: StatsResponse = serde_json::from_str(json).unwrap();
+    let sample = Sample::from_stats_response(&parsed).unwrap();
+    assert_eq!(sample.cpu_user_usage, Some(5_000_000_000));
+    assert_eq!(sample.cpu_kernel_usage, Some(3_000_000_000));
+    assert_eq!(sample.cpu_previous_user_usage, Some(2_000_000_000));
+    assert_eq!(sample.cpu_previous_kernel_usage, Some(1_000_000_000));
+
+    let derived = derive(None, &sample, TaskLimits::default());
+    assert_eq!(derived.cpu_cores_used, Some(0.5));
+    assert_eq!(derived.cpu_user_cores_used, Some(0.3));
+    assert_eq!(derived.cpu_kernel_cores_used, Some(0.2));
+}
+
+#[test]
+fn user_and_kernel_cpu_split_is_none_when_absent() {
+    let json = r#"{
+        "read": "2026-07-18T00:00:00Z",
+        "cpu_stats": { "cpu_usage": { "total_usage": 1000 } },
+        "memory_stats": { "usage": 100, "limit": 200 }
+    }"#;
+    let parsed: StatsResponse = serde_json::from_str(json).unwrap();
+    let sample = Sample::from_stats_response(&parsed).unwrap();
+    assert_eq!(sample.cpu_user_usage, None);
+    assert_eq!(sample.cpu_kernel_usage, None);
+    assert_eq!(sample.cpu_previous_user_usage, None);
+    assert_eq!(sample.cpu_previous_kernel_usage, None);
 }

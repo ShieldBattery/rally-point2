@@ -451,3 +451,62 @@ fn omitted_network_counters_do_not_create_a_spike_when_they_reappear() {
     assert_eq!(stable.net_rx_mibps, Some(1.0));
     assert_eq!(stable.net_tx_mibps, Some(1.0));
 }
+
+#[test]
+fn user_and_kernel_cores_use_the_total_cores_interval_and_reset_handling() {
+    let prev = sample_at(
+        10,
+        Sample {
+            cpu_total_usage: 4_000_000_000,
+            cpu_user_usage: Some(3_000_000_000),
+            cpu_kernel_usage: Some(1_000_000_000),
+            ..Default::default()
+        },
+    );
+    let curr = sample_at(
+        20,
+        Sample {
+            cpu_total_usage: 9_000_000_000,
+            cpu_user_usage: Some(6_000_000_000),
+            cpu_kernel_usage: Some(3_000_000_000),
+            ..Default::default()
+        },
+    );
+    let derived = derive(Some(&prev), &curr, TaskLimits::default());
+    assert_eq!(derived.cpu_cores_used, Some(0.5));
+    assert_eq!(derived.cpu_user_cores_used, Some(0.3));
+    assert_eq!(derived.cpu_kernel_cores_used, Some(0.2));
+
+    // A repeated provider timestamp (cached sample) makes every rate None.
+    let stale = derive(Some(&prev), &prev, TaskLimits::default());
+    assert_eq!(stale.cpu_user_cores_used, None);
+    assert_eq!(stale.cpu_kernel_cores_used, None);
+
+    // A reset counter yields None for that mode only.
+    let reset = sample_at(
+        20,
+        Sample {
+            cpu_total_usage: 9_000_000_000,
+            cpu_user_usage: Some(100),
+            cpu_kernel_usage: Some(3_000_000_000),
+            ..Default::default()
+        },
+    );
+    let derived = derive(Some(&prev), &reset, TaskLimits::default());
+    assert_eq!(derived.cpu_user_cores_used, None);
+    assert_eq!(derived.cpu_kernel_cores_used, Some(0.2));
+
+    // Providers that omit the split leave both None while the total stands.
+    let bare_prev = sample_at(10, Sample::default());
+    let bare = sample_at(
+        20,
+        Sample {
+            cpu_total_usage: 5_000_000_000,
+            ..Default::default()
+        },
+    );
+    let derived = derive(Some(&bare_prev), &bare, TaskLimits::default());
+    assert_eq!(derived.cpu_cores_used, Some(0.5));
+    assert_eq!(derived.cpu_user_cores_used, None);
+    assert_eq!(derived.cpu_kernel_cores_used, None);
+}

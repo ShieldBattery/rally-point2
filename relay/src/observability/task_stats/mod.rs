@@ -19,11 +19,12 @@
 
 mod derive;
 mod fetch;
+mod host;
 #[cfg(test)]
 mod tests;
 
 use derive::{derive, derive_work};
-use fetch::{Sample, TaskLimits, fetch, fetch_task_limits};
+use fetch::{Sample, TaskFactsProbe, fetch, fetch_task_limits};
 
 use std::time::Duration;
 
@@ -175,6 +176,31 @@ pub fn spawn_if_enabled(
     ));
 }
 
+/// Logs the one-time `relay host facts` line: CPU identity, kernel release,
+/// and how long a fixed workload took at startup. The workload burns CPU for
+/// tens of milliseconds, so it runs on a blocking thread, not an async worker.
+async fn log_host_facts() {
+    let joined = tokio::task::spawn_blocking(|| (host::read_host_facts(), host::calibrate())).await;
+    let (facts, calibration_ns) = match joined {
+        Ok(result) => result,
+        Err(error) => {
+            tracing::debug!(%error, "host facts task failed; skipping the host facts line");
+            return;
+        }
+    };
+    tracing::info!(
+        cpu_implementer = ?facts.cpu.implementer,
+        cpu_part = ?facts.cpu.part,
+        cpu_variant = ?facts.cpu.variant,
+        cpu_revision = ?facts.cpu.revision,
+        cpu_model = ?facts.cpu.model,
+        logical_cpus = ?facts.cpu.logical_cpus,
+        kernel_release = ?facts.kernel_release,
+        calibration_ns,
+        "relay host facts",
+    );
+}
+
 /// The poll loop: GET the stats endpoint every `interval`, compute the
 /// deltas against the previous sample, and log a structured line. A failed or
 /// timed-out GET, or a response that doesn't parse, is logged at debug and
@@ -191,40 +217,49 @@ async fn run(
         interval_secs = interval.as_secs(),
         "task-stats reporter started"
     );
-    let mut task_limits = TaskLimits::default();
+    log_host_facts().await;
+    let mut task = TaskFactsProbe::default();
+    let mut prev_jiffies: Option<host::CpuJiffies> = None;
     let mut prev: Option<(Sample, WorkSnapshot, std::time::Instant)> = None;
     let mut ticker = tokio::time::interval(interval);
     loop {
         ticker.tick().await;
-        // Task allocations are immutable for a running Fargate task. Retry
-        // transient or incomplete metadata responses until both limits are
-        // known, then keep the cached values for the reporter's lifetime.
-        if !task_limits.is_complete() {
+        // Task allocations and placement are immutable for a running Fargate
+        // task. Retry transient or incomplete metadata responses until both
+        // limits are known (and, for a bounded number of further reads, the
+        // availability zone), then keep the cached values for the reporter's
+        // lifetime.
+        if task.wants_read() {
             match tokio::time::timeout(FETCH_TIMEOUT, fetch_task_limits(&client, &task_uri)).await {
                 Ok(Ok(observed)) => {
-                    task_limits.merge(observed);
-                    if task_limits.is_complete() {
-                        tracing::info!(
-                            task_cpu_vcpus = task_limits.cpu_vcpus.unwrap_or_default(),
-                            task_mem_limit_mib = task_limits.memory_mib.unwrap_or_default(),
-                            "task-stats task limits recorded",
-                        );
-                    } else {
+                    task.record(Some(observed));
+                    if !task.limits().is_complete() {
                         tracing::debug!(
-                            task_cpu_vcpus = ?task_limits.cpu_vcpus,
-                            task_mem_limit_mib = ?task_limits.memory_mib,
+                            task_cpu_vcpus = ?task.limits().cpu_vcpus,
+                            task_mem_limit_mib = ?task.limits().memory_mib,
                             "task metadata limits incomplete; will retry",
                         );
                     }
                 }
                 Ok(Err(error)) => {
-                    tracing::debug!(%error, "task metadata limits read failed; will retry");
+                    tracing::debug!(%error, "task metadata read failed; will retry");
+                    task.record(None);
                 }
                 Err(_) => {
-                    tracing::debug!("task metadata limits read timed out; will retry");
+                    tracing::debug!("task metadata read timed out; will retry");
+                    task.record(None);
                 }
             }
+            if let Some(facts) = task.take_report() {
+                tracing::info!(
+                    task_cpu_vcpus = facts.limits.cpu_vcpus.unwrap_or_default(),
+                    task_mem_limit_mib = facts.limits.memory_mib.unwrap_or_default(),
+                    availability_zone = ?facts.availability_zone,
+                    "task-stats task limits recorded",
+                );
+            }
         }
+        let task_limits = task.limits();
         let now = std::time::Instant::now();
         let curr = match tokio::time::timeout(FETCH_TIMEOUT, fetch(&client, &uri)).await {
             Ok(Ok(sample)) => sample,
@@ -237,6 +272,11 @@ async fn run(
                 continue;
             }
         };
+        let jiffies = host::read_cpu_jiffies();
+        let cpu_steal_pct = prev_jiffies
+            .zip(jiffies)
+            .and_then(|(before, after)| host::steal_pct(before, after));
+        prev_jiffies = jiffies;
         let ring = context.turn_ring.totals();
         let work = WorkSnapshot::from_sources(context.flight_recorder.relay_work_snapshot(), ring);
 
@@ -260,6 +300,9 @@ async fn run(
             relay_id = context.relay_id,
             cpu_pct = ?derived.cpu_pct,
             cpu_cores_used = ?derived.cpu_cores_used,
+            cpu_user_cores_used = ?derived.cpu_user_cores_used,
+            cpu_kernel_cores_used = ?derived.cpu_kernel_cores_used,
+            cpu_steal_pct = ?cpu_steal_pct,
             cpu_total_usage_ns = curr.cpu_total_usage,
             provider_read_unix_ns = ?curr.provider_read_unix_ns,
             provider_interval_ms = ?derived.provider_interval_ms,

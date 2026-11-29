@@ -30,10 +30,88 @@ pub(super) async fn fetch(client: &StatsClient, uri: &Uri) -> Result<Sample, Fet
 pub(super) async fn fetch_task_limits(
     client: &StatsClient,
     uri: &Uri,
-) -> Result<TaskLimits, FetchError> {
+) -> Result<TaskFacts, FetchError> {
     let body = fetch_body(client, uri).await?;
     let parsed: TaskMetadataResponse = serde_json::from_slice(&body).map_err(FetchError::Parse)?;
-    Ok(TaskLimits::from_response(parsed))
+    Ok(TaskFacts::from_response(parsed))
+}
+
+/// What one `/task` response yields: the rate-math limits plus the task's
+/// availability zone. Kept apart from [`TaskLimits`] so that stays `Copy`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(super) struct TaskFacts {
+    pub(super) limits: TaskLimits,
+    pub(super) availability_zone: Option<String>,
+}
+
+impl TaskFacts {
+    pub(super) fn from_response(response: TaskMetadataResponse) -> Self {
+        let availability_zone = response
+            .availability_zone
+            .clone()
+            .filter(|zone| !zone.is_empty());
+        Self {
+            limits: TaskLimits::from_response(response),
+            availability_zone,
+        }
+    }
+}
+
+/// How many further `/task` reads look for the availability zone once both
+/// limits are known. The zone is a label for the log, not an input to any
+/// rate, so a response that omits it is worth a few more tries but a platform
+/// that never reports it must not keep the reporter polling task metadata for
+/// the task's whole life.
+pub(super) const ZONE_EXTRA_READS: u32 = 6;
+
+/// Accumulates `/task` reads until the task's facts are settled: both limits
+/// known, and the availability zone either known or given up on after
+/// [`ZONE_EXTRA_READS`] further reads. Everything it gathers is immutable for
+/// a running task, so once settled it never asks for another read.
+#[derive(Debug, Default)]
+pub(super) struct TaskFactsProbe {
+    facts: TaskFacts,
+    zone_reads: u32,
+    reported: bool,
+}
+
+impl TaskFactsProbe {
+    /// The limits gathered so far; either may still be unknown.
+    pub(super) fn limits(&self) -> TaskLimits {
+        self.facts.limits
+    }
+
+    /// Whether another `/task` read could still add something.
+    pub(super) fn wants_read(&self) -> bool {
+        !self.facts.limits.is_complete()
+            || (self.facts.availability_zone.is_none() && self.zone_reads < ZONE_EXTRA_READS)
+    }
+
+    /// Folds in the outcome of one read; `None` is a failed or timed-out read.
+    /// A read made after the limits were already known was made only for the
+    /// zone, so it spends one of the extra reads whether or not it succeeded.
+    pub(super) fn record(&mut self, observed: Option<TaskFacts>) {
+        if self.facts.limits.is_complete() {
+            self.zone_reads = self.zone_reads.saturating_add(1);
+        }
+        if let Some(observed) = observed {
+            self.facts.limits.merge(observed.limits);
+            if self.facts.availability_zone.is_none() {
+                self.facts.availability_zone = observed.availability_zone;
+            }
+        }
+    }
+
+    /// The settled facts, exactly once: `Some` on the first call after no
+    /// further read is wanted, `None` before that and ever after. Lets the
+    /// caller log one line that carries the zone whenever any read supplied it.
+    pub(super) fn take_report(&mut self) -> Option<&TaskFacts> {
+        if self.reported || self.wants_read() {
+            return None;
+        }
+        self.reported = true;
+        Some(&self.facts)
+    }
 }
 
 async fn fetch_body(client: &StatsClient, uri: &Uri) -> Result<Bytes, FetchError> {
@@ -110,6 +188,8 @@ impl TaskLimits {
 pub(super) struct TaskMetadataResponse {
     #[serde(rename = "Limits", default)]
     limits: Option<TaskLimitsResponse>,
+    #[serde(rename = "AvailabilityZone", default)]
+    availability_zone: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -148,6 +228,12 @@ struct CpuStats {
 #[derive(Debug, Deserialize)]
 struct CpuUsage {
     total_usage: u64,
+    /// Cumulative user-mode and kernel-mode CPU nanoseconds, in the same units
+    /// as `total_usage`. Absent on providers that don't split them out.
+    #[serde(default)]
+    usage_in_usermode: Option<u64>,
+    #[serde(default)]
+    usage_in_kernelmode: Option<u64>,
     #[serde(default)]
     percpu_usage: Option<Vec<u64>>,
 }
@@ -185,6 +271,12 @@ pub(super) struct Sample {
     pub(super) provider_preread_unix_ns: Option<i128>,
     pub(super) cpu_total_usage: u64,
     pub(super) cpu_previous_total_usage: Option<u64>,
+    /// Cumulative user-mode CPU nanoseconds (a split of `cpu_total_usage`).
+    pub(super) cpu_user_usage: Option<u64>,
+    pub(super) cpu_previous_user_usage: Option<u64>,
+    /// Cumulative kernel-mode CPU nanoseconds (a split of `cpu_total_usage`).
+    pub(super) cpu_kernel_usage: Option<u64>,
+    pub(super) cpu_previous_kernel_usage: Option<u64>,
     pub(super) cpu_system_usage: Option<u64>,
     pub(super) cpu_previous_system_usage: Option<u64>,
     pub(super) online_cpus: u64,
@@ -228,6 +320,16 @@ impl Sample {
                 .precpu_stats
                 .as_ref()
                 .map(|stats| stats.cpu_usage.total_usage),
+            cpu_user_usage: resp.cpu_stats.cpu_usage.usage_in_usermode,
+            cpu_previous_user_usage: resp
+                .precpu_stats
+                .as_ref()
+                .and_then(|stats| stats.cpu_usage.usage_in_usermode),
+            cpu_kernel_usage: resp.cpu_stats.cpu_usage.usage_in_kernelmode,
+            cpu_previous_kernel_usage: resp
+                .precpu_stats
+                .as_ref()
+                .and_then(|stats| stats.cpu_usage.usage_in_kernelmode),
             cpu_system_usage: resp.cpu_stats.system_cpu_usage,
             cpu_previous_system_usage: resp
                 .precpu_stats

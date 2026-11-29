@@ -17,8 +17,10 @@
   `flush_session`/`flush_all`).
 - `flight_upload.rs` (sibling of `flight_recorder/`) — the presigned-URL PUT.
 - `task_stats/`: `mod.rs` (`spawn_if_enabled` + poll loop) · `fetch.rs`
-  (ECS GETs, JSON shapes, `Sample`/`TaskLimits`) · `derive.rs` (pure
-  `derive`/`derive_work` rate math).
+  (ECS GETs, JSON shapes, `Sample`/`TaskLimits`/`TaskFacts`, and
+  `TaskFactsProbe`, which decides when `/task` reads stop) · `derive.rs`
+  (pure `derive`/`derive_work` rate math) · `host.rs` (`/proc` CPU identity,
+  steal %, startup workload timing; all degrade to `None` off Linux).
 
 ## Recording: what and bounds
 Events + link-health samples + turn-stream counters — summaries only (seqs,

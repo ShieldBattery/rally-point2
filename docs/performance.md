@@ -148,6 +148,27 @@ that host-relative counter is noticeably noisier across Fargate placements.
 For a 0.5-vCPU task, divide `cpu_cores_used` by `0.5` (or multiply by 200) to get
 task-allotment utilization; for a 1-vCPU task, multiply by 100.
 
+To tell why identical work costs different CPU on different task placements,
+the reporter also logs host diagnostics. `cpu_user_cores_used` and
+`cpu_kernel_cores_used` split `cpu_cores_used` into user-mode and kernel-mode
+time over the same interval (a kernel-heavy split points at a costlier
+network/kernel path). `cpu_steal_pct` is the share of CPU time the kernel
+accounted as steal since the previous tick, from `/proc/stat`: time the guest
+was runnable but the hypervisor ran something else. It shows that time was
+lost, not why, and a zero is only meaningful once the deployed platform has
+been seen to report steal at all. It is absent on the first tick. Once at
+startup a `relay host facts` line records `cpu_implementer`, `cpu_part`,
+`cpu_variant`, `cpu_revision`, `cpu_model` (decoded Neoverse name or x86 model
+name), `logical_cpus`, `kernel_release`, and `calibration_ns`, the best of
+five runs of a fixed CPU-bound workload. `calibration_ns` is wall-clock time,
+so it is a startup elapsed-time signal rather than a pure per-core speed:
+scheduling delay across all five runs raises it on identical hardware. Compare
+it only between tasks on the same relay build, and read it alongside the CPU
+identity, steal, and the user/kernel split rather than on its own; changing
+the workload invalidates comparison with earlier logs. The `task limits
+recorded` line also carries the task's `availability_zone`, logged once the
+zone is known or after a few further metadata reads have failed to supply it.
+
 The `estimated_cpu_ns_per_*` fields pair independently sampled CPU and relay-work
 counters, so they are explicitly estimates. They are emitted only when the ECS
 provider interval and local work interval are within 20%; check

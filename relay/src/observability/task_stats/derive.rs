@@ -31,6 +31,10 @@ pub(super) struct Derived {
     /// `cpu_pct`, this does not depend on the host-wide system CPU counter: 1.0
     /// means one full core and 0.5 means half a core.
     pub(super) cpu_cores_used: Option<f64>,
+    /// The user-mode and kernel-mode shares of `cpu_cores_used`, over the same
+    /// interval. `None` wherever the provider omits the split or a counter reset.
+    pub(super) cpu_user_cores_used: Option<f64>,
+    pub(super) cpu_kernel_cores_used: Option<f64>,
     pub(super) mem_working_set_mib: f64,
     pub(super) mem_limit_mib: Option<f64>,
     pub(super) provider_interval_ns: Option<u128>,
@@ -185,9 +189,32 @@ pub(super) fn derive(prev: Option<&Sample>, curr: &Sample, task_limits: TaskLimi
         let cpu_delta = cpu_delta?;
         Some((cpu_delta as f64 / system_delta as f64) * curr.online_cpus as f64 * 100.0)
     });
-    let cpu_cores_used = provider_interval_ns
-        .zip(cpu_delta)
-        .map(|(elapsed, delta)| delta as f64 / elapsed as f64);
+    let cores_used = |delta: Option<u64>| {
+        provider_interval_ns
+            .zip(delta)
+            .map(|(elapsed, delta)| delta as f64 / elapsed as f64)
+    };
+    // The user/kernel split follows exactly the same baseline choice and
+    // counter-reset handling as the total.
+    let mode_delta =
+        |current: Option<u64>, prev_value: fn(&Sample) -> Option<u64>, preread: Option<u64>| {
+            let baseline = match prev {
+                Some(prev) => prev_value(prev),
+                None => preread,
+            };
+            current.zip(baseline).and_then(|(c, b)| c.checked_sub(b))
+        };
+    let cpu_cores_used = cores_used(cpu_delta);
+    let cpu_user_cores_used = cores_used(mode_delta(
+        curr.cpu_user_usage,
+        |sample| sample.cpu_user_usage,
+        curr.cpu_previous_user_usage,
+    ));
+    let cpu_kernel_cores_used = cores_used(mode_delta(
+        curr.cpu_kernel_usage,
+        |sample| sample.cpu_kernel_usage,
+        curr.cpu_previous_kernel_usage,
+    ));
 
     let mem_working_set = curr.mem_usage.saturating_sub(curr.mem_inactive_file);
     let container_mem_limit_mib = (curr.mem_limit > 0
@@ -209,6 +236,8 @@ pub(super) fn derive(prev: Option<&Sample>, curr: &Sample, task_limits: TaskLimi
     Derived {
         cpu_pct,
         cpu_cores_used,
+        cpu_user_cores_used,
+        cpu_kernel_cores_used,
         mem_working_set_mib: mem_working_set as f64 / MIB,
         mem_limit_mib: task_limits.memory_mib.or(container_mem_limit_mib),
         provider_interval_ns,
