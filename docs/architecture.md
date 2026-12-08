@@ -130,8 +130,13 @@ redundantly-packed payloads.
   no ack in return, so receiving one must *not* schedule another (or two idle links would trade
   ack-only packets forever).
 - A **maintenance flush** retransmits during the gaps the fresh stream can't cover: when an outbound
-  turn re-carries unacked payloads (the common case) the flush timer is pushed out and never fires, so
-  it costs no extra packets; it fires only when a near-MTU turn left no room for redundancy, or the
+  turn re-carries unacked payloads the flush timer is pushed out. The relay also pushes it out when a
+  forwarded turn carried its whole unacked window — the healthy steady state, where the client
+  confirms each turn before the next is forwarded and only the fresh turn is outstanding — so on the
+  relay it never fires while turns flow and costs no extra packets. The client pushes it out only on a
+  re-carry, so on a healthy link its flush still fires on its interval and sends a packet whenever a
+  turn is in flight or acks are owed at that moment. Either way it fires when a turn left an older
+  unacked payload uncarried (a near-MTU turn, or one not yet due under the carry spacing), or the
   link is idle, and re-carries the unacked payloads then — all of them the byte budget allows, since
   the carry spacing gates only packets that carry a fresh payload.
 - Under *sustained* loss where redundancy can't keep up, the unacked window is **capped** rather than

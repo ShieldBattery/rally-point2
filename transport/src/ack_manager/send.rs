@@ -217,8 +217,11 @@ impl AckManager {
                 // candidate (a wide turn sharing a packet with a fresh one),
                 // the packet deliberately carries **no redundancy at all**
                 // rather than serving smaller, lower-priority candidates
-                // around it. Both drivers arm their maintenance flush exactly
-                // when a send re-carried nothing, and a flush packet — no
+                // around it. Both drivers leave their maintenance flush armed
+                // when a send re-carried nothing while an older payload stays
+                // unacked (the relay rests it after such a send only when the
+                // send carried its entire unacked window, which this case
+                // never is), and a flush packet — no
                 // fresh payload — always has room for any registered payload:
                 // the send layers admit datagram payloads against
                 // [`GUARANTEED_DATAGRAM_BUDGET`], the budget no legal path MTU

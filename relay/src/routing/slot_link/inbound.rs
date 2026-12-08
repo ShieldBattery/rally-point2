@@ -248,20 +248,21 @@ pub(super) async fn handle_forwarded(
                 }
                 return ControlFlow::Continue(());
             }
-            // The forwarded turn goes out carrying our acks. If it
-            // also re-carried unacked turns, recovery is riding the
-            // stream, so push the flush out; if it carried none (a
-            // near-MTU turn), leave the timer so the flush
-            // retransmits them.
+            // The forwarded turn goes out carrying our acks. Whether it
+            // also rests the maintenance flush is `forward_rests_flush`'s
+            // call; a datagram the path refused rode nowhere, so it never
+            // does.
             match send_packet(
                 link,
                 Some(payload),
                 &ctx.flight_counters,
                 ctx.turns_complete_stamp(),
             ) {
-                Ok(carried_redundancy) => {
+                Ok(sent) => {
                     ctx.acks_owed = false;
-                    if carried_redundancy {
+                    if sent.is_some_and(|redundant| {
+                        forward_rests_flush(redundant, link.payloads_in_flight())
+                    }) {
                         ctx.flush_deadline = Instant::now() + FLUSH_INTERVAL;
                     }
                     if link.payloads_in_flight() > UNACKED_WINDOW_CAP {
@@ -352,27 +353,48 @@ pub(super) fn handle_beacon_cursor(
     ControlFlow::Continue(())
 }
 
+/// Whether a forwarded send the transport accepted lets the maintenance flush
+/// rest for another interval, given how many unacked payloads it re-carried
+/// and the unacked window right after it (the fresh turn included).
+///
+/// The flush exists to carry what the outbound stream is not carrying. A send
+/// that re-carried something has recovery riding the stream. A send that
+/// carried the whole unacked window — nothing was outstanding but the fresh
+/// turn itself, the steady state of a healthy link whose client confirms each
+/// turn before the next is forwarded — leaves a flush nothing to add: the next
+/// forwarded turn re-carries this one if it is still unacked, and if the
+/// stream stops here the flush still fires one interval after this send.
+///
+/// A send that re-carried nothing while older payloads stay unacked (none due
+/// under the carry spacing yet, or a wide head of line that did not fit beside
+/// the fresh turn) leaves the timer alone: the flush is what retransmits them.
+pub(in crate::routing) fn forward_rests_flush(redundant: usize, in_flight: usize) -> bool {
+    redundant > 0 || in_flight <= 1
+}
+
 /// Sends one packet carrying `turns_complete` (see `SlotLinkCtx::turns_complete_stamp`),
-/// returning whether it re-carried any still-unacked turn — if so, retransmission is
-/// already riding the forward stream and the flush can rest.
+/// returning how many still-unacked turns it re-carried, or `None` when the path
+/// refused the datagram.
 ///
 /// A refused datagram (`PayloadTooLarge`) here is a *bundle* that outgrew a
 /// path-MTU shrink between sizing and sending — a recoverable loss the next,
 /// smaller bundle re-carries, so it is not an error. It can never be a lone
 /// turn too big for the path: the forward branch pre-checks with
 /// [`Link::payload_fits`] and diverts those to the control stream (and the
-/// link itself refuses one pre-registration as a second line of defense).
+/// link itself refuses one pre-registration as a second line of defense). Its
+/// fresh turn is registered as unacked but rode nothing, which is why it is
+/// reported apart from a send that re-carried nothing.
 pub(super) fn send_packet(
     link: &mut Link,
     payload: Option<Payload>,
     counters: &crate::observability::flight_recorder::SlotCounters,
     turns_complete: Option<u64>,
-) -> Result<bool, LinkError> {
+) -> Result<Option<usize>, LinkError> {
     link.set_turns_complete(turns_complete);
     match link.send(payload) {
         Ok(redundant) => {
             counters.note_redundancy(redundant);
-            Ok(redundant > 0)
+            Ok(Some(redundant))
         }
         Err(LinkError::PayloadTooLarge { needed, budget }) => {
             tracing::debug!(
@@ -380,7 +402,7 @@ pub(super) fn send_packet(
                 budget,
                 "datagram refused by a shrunken path; will re-carry"
             );
-            Ok(false)
+            Ok(None)
         }
         Err(error) => Err(error),
     }

@@ -15,12 +15,13 @@ use super::departure::{decide_and_broadcast_abandoned, report_own_presence};
 use super::drops::handle_drop_request;
 use super::forward::game_result_admissible;
 use super::registry::deregister;
-use super::slot_link::{end_slot_link, should_sample_active_conditions};
+use super::slot_link::{end_slot_link, forward_rests_flush, should_sample_active_conditions};
 
 mod abandoned;
 mod drop_diagnostics;
 mod drop_holds;
 mod finalized_drops;
+mod flush_rule;
 mod forward_queue;
 mod phase;
 mod reconnect_races;

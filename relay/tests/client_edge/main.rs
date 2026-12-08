@@ -23,6 +23,7 @@ mod leaves;
 mod lobby_policy;
 mod lobby_policy_descriptor;
 mod lobby_resend;
+mod maintenance_flush;
 mod provisional;
 mod reconnect;
 mod region_labels;

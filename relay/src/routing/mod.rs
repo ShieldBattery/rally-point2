@@ -160,10 +160,14 @@ type ConnectivityChange = (SlotId, bool, Option<u64>);
 /// already re-carrying unacked turns.
 ///
 /// The timer is reset whenever a forwarded turn re-carries unacked turns as
-/// redundancy — the common case, where recovery rides the forward stream and the
-/// flush never fires, so it costs no extra packets. It is *not* reset by a forward
-/// that carried no redundancy (a near-MTU turn that filled the datagram) or by an
-/// idle stretch; in those cases it fires and sends an ack-only packet that re-carries
+/// redundancy, where recovery rides the forward stream. On a client link it is
+/// also reset by a forward that carried the link's whole unacked window — the
+/// healthy steady state, where the client confirms each turn before the next is
+/// forwarded and only the fresh turn is ever outstanding — so there the flush
+/// never fires while turns flow and costs no extra packets. It is *not* reset by
+/// a forward that left an older unacked turn uncarried (a near-MTU turn that
+/// filled the datagram, or one not yet due for a re-carry) or by an idle
+/// stretch; in those cases it fires and sends an ack-only packet that re-carries
 /// unacked turns oldest-first and folds in owed acks, so a client with no turns
 /// coming back (a lone slot, a quiet session, a stalled peer) still retires what it
 /// sent. It stays silent when nothing is unacked and no acks are owed. Set to a few

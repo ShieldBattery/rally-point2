@@ -34,7 +34,7 @@ mod setup;
 mod teardown;
 
 #[cfg(test)]
-pub(in crate::routing) use inbound::should_sample_active_conditions;
+pub(in crate::routing) use inbound::{forward_rests_flush, should_sample_active_conditions};
 #[cfg(test)]
 pub(in crate::routing) use rollback_stats::{
     ROLLBACK_STATS_PER_WINDOW, ROLLBACK_STATS_WINDOW, RollbackStatsAdmission,
@@ -367,9 +367,10 @@ pub async fn run_slot_link(
     // and the flush only needs to carry acks when no forward has.
     let acks_owed = false;
     // The next maintenance flush. Pushed out whenever a forwarded turn re-carries
-    // unacked turns (recovery is riding the forward stream, so no flush is due); left
-    // to fire when a forward carries no redundancy or the link is idle, so a turn the
-    // fresh packets can't re-carry is still retransmitted.
+    // unacked turns or carries the whole unacked window (either way no flush has
+    // anything to add); left to fire when a forward leaves an older unacked turn
+    // uncarried or the link is idle, so a turn the fresh packets can't re-carry is
+    // still retransmitted.
     let flush_deadline = Instant::now() + FLUSH_INTERVAL;
     // Whether to keep resampling this slot's link conditions on the pre-start tick.
     // Armed only while the session has not started (a late slot joining an already

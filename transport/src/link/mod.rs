@@ -417,9 +417,11 @@ impl Link {
     /// fresh turn, if any, is not counted). A no-payload call is ack-only when
     /// there is no unacked redundancy to pack.
     ///
-    /// That count lets a caller tell whether retransmission is already riding the
-    /// outbound stream (redundancy carried) or whether it must schedule a standalone
-    /// flush — a near-MTU turn fills the datagram and re-carries nothing.
+    /// That count, read with [`payloads_in_flight`](Self::payloads_in_flight),
+    /// lets a caller tell whether retransmission is already riding the outbound
+    /// stream (redundancy carried, or nothing older was left to carry) or whether
+    /// it must schedule a standalone flush — a near-MTU turn fills the datagram
+    /// and re-carries nothing while older payloads wait.
     ///
     /// The bundle is sized to the connection's live `max_datagram_size()`, so it
     /// tracks path-MTU changes. A datagram that does not fit the path is surfaced as
