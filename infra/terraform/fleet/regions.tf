@@ -30,6 +30,8 @@ module "region" {
   relay_port        = var.relay_port
   extra_relay_ports = var.extra_relay_ports
   container_name    = var.container_name
+  # A region's own beacon pacing when it has one, otherwise the environment's.
+  beacon_min_interval_ms = lookup(var.region_beacon_min_interval_ms, each.key, var.beacon_min_interval_ms)
 
   coordinator_url              = var.coordinator_url
   coordinator_bootstrap_secret = var.coordinator_bootstrap_secret

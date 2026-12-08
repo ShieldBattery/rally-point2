@@ -101,3 +101,9 @@ variable "container_name" {
   description = "Relay container name in the task definition. The coordinator targets this name when injecting per-launch environment overrides."
   default     = "relay"
 }
+
+variable "beacon_min_interval_ms" {
+  type        = number
+  description = "Minimum spacing in milliseconds between the relay's ack-beacon writes to one client (RELAY_BEACON_MIN_INTERVAL_MS). 0 leaves the variable out of the task definition, so the relay keeps its default of writing on every advance."
+  default     = 0
+}

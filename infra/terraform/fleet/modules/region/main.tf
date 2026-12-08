@@ -250,12 +250,23 @@ resource "aws_ecs_task_definition" "relay" {
       # here. The tenant verifying keys a relay checks player tokens against
       # arrive over the coordinator control connection, so no tenant material
       # rides in the task environment either.
-      environment = [
-        {
-          name  = "RELAY_COORDINATOR_URL"
-          value = var.coordinator_url
-        },
-      ]
+      #
+      # Beacon pacing is emitted only when set, so a region left at the
+      # relay's default carries an unchanged task definition.
+      environment = concat(
+        [
+          {
+            name  = "RELAY_COORDINATOR_URL"
+            value = var.coordinator_url
+          },
+        ],
+        var.beacon_min_interval_ms > 0 ? [
+          {
+            name  = "RELAY_BEACON_MIN_INTERVAL_MS"
+            value = tostring(var.beacon_min_interval_ms)
+          },
+        ] : [],
+      )
 
       # The bootstrap secret comes from SSM Parameter Store, never plain env, so
       # its value never appears in the task definition or the console.

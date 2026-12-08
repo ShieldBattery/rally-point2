@@ -54,6 +54,35 @@ variable "region_task_sizes" {
   }
 }
 
+variable "beacon_min_interval_ms" {
+  type        = number
+  description = "Minimum spacing in milliseconds between a relay's ack-beacon writes to one client (RELAY_BEACON_MIN_INTERVAL_MS). 0 writes on every cursor advance, one packet per client turn; a few turns' worth (e.g. 150) cuts that egress, at the cost of clients force-retiring their unacked window up to that much later when datagram acks are being lost. Advances held back are always sent in a trailing write."
+  default     = 0
+
+  validation {
+    condition     = var.beacon_min_interval_ms >= 0 && floor(var.beacon_min_interval_ms) == var.beacon_min_interval_ms
+    error_message = "beacon_min_interval_ms must be a whole number of milliseconds, 0 or more."
+  }
+}
+
+variable "region_beacon_min_interval_ms" {
+  type        = map(number)
+  description = "Per-region beacon_min_interval_ms, keyed by coordinator region id, for rolling pacing out (or back) one region at a time. A region absent here runs beacon_min_interval_ms."
+  default     = {}
+
+  # A misspelled region id would otherwise be ignored silently, leaving that
+  # region on the environment-wide interval while the tfvars claims otherwise.
+  validation {
+    condition     = alltrue([for id in keys(var.region_beacon_min_interval_ms) : contains(keys(local.regions), id)])
+    error_message = "region_beacon_min_interval_ms may only name regions this environment runs (see region-catalog.json)."
+  }
+
+  validation {
+    condition     = alltrue([for ms in values(var.region_beacon_min_interval_ms) : ms >= 0 && floor(ms) == ms])
+    error_message = "region_beacon_min_interval_ms values must be whole numbers of milliseconds, 0 or more."
+  }
+}
+
 variable "coordinator_url" {
   type        = string
   description = "Base URL of the coordinator the relays enroll with (RELAY_COORDINATOR_URL)."
