@@ -31,7 +31,9 @@
 //! - **Ack-beacon backstop**: the receiver's contiguous delivered prefix is
 //!   shipped back periodically and force-retires the sender's window
 //!   ([`AckManager::retire_payloads_through`]), exactly as the reliable
-//!   beacon stream does in production.
+//!   beacon stream does in production. A run can pace it the way a relay may
+//!   pace its beacon writes: a changed cursor ships only once the last
+//!   shipment is a pacing interval old, on the first receiver tick past that.
 //! - **Sender model**: the tuning scenarios send a fresh turn every tick and
 //!   nothing else, the uninterrupted stream the refill is tuned against. The
 //!   stalling scenarios model a rollback client instead: it stops producing
@@ -68,6 +70,17 @@ const TURN_MS: f64 = 1000.0 / 24.0;
 const DATAGRAM_BUDGET: usize = 1350;
 
 fn run(scenario: &Scenario, policy: RecarryPolicy, seed: u64) -> RunStats {
+    run_paced(scenario, policy, seed, None)
+}
+
+/// [`run`] with the receiver's beacon paced to at most one shipment per
+/// `beacon_pace_ms`; `None` ships the cursors every receiver tick.
+fn run_paced(
+    scenario: &Scenario,
+    policy: RecarryPolicy,
+    seed: u64,
+    beacon_pace_ms: Option<f64>,
+) -> RunStats {
     let mut sender = AckManager::with_policy(policy);
     let mut receiver = AckManager::new();
 
@@ -105,8 +118,11 @@ fn run(scenario: &Scenario, policy: RecarryPolicy, seed: u64) -> RunStats {
             flush_packets: 0,
             flush_bytes: 0.0,
             max_flush_packet_bytes: 0,
+            max_in_flight: 0,
         },
     };
+    // The paced beacon's last shipment: when, and what it carried.
+    let mut last_beacon: Option<(f64, Vec<(SlotId, u64)>)> = None;
 
     net.push(0.0, EventKind::SenderTick);
     net.push(TURN_MS / 2.0, EventKind::ReceiverTick);
@@ -162,6 +178,7 @@ fn run(scenario: &Scenario, policy: RecarryPolicy, seed: u64) -> RunStats {
                     }
                     net.dispatch_forward(now_ms, packet);
                 }
+                net.stats.max_in_flight = net.stats.max_in_flight.max(sender.payloads_in_flight());
                 // Track the worst prefix lag: newest created seq vs slot 0's
                 // delivered prefix, in turns (one seq per tick while the
                 // sender isn't stalled).
@@ -188,13 +205,21 @@ fn run(scenario: &Scenario, policy: RecarryPolicy, seed: u64) -> RunStats {
                     net.push(at, EventKind::DeliverReverse(packet));
                 }
                 // Beacon cursor snapshot rides the reliable stream: delayed,
-                // never lost.
+                // never lost. Paced, it ships only a change, and only once
+                // the last shipment is a pacing interval old; a change held
+                // back ships on the first tick past that, as the trailing
+                // write.
                 let cursors: Vec<(SlotId, u64)> = prefixes
                     .iter()
                     .filter_map(|(slot, p)| p.delivered_through.map(|d| (SlotId(*slot), d)))
                     .collect();
-                if !cursors.is_empty() {
+                let ship = match (beacon_pace_ms, &last_beacon) {
+                    (None, _) | (Some(_), None) => true,
+                    (Some(pace), Some((at, shipped))) => now_ms >= at + pace && cursors != *shipped,
+                };
+                if !cursors.is_empty() && ship {
                     let at = now_ms + net.reverse.owd_at(now_ms);
+                    last_beacon = Some((now_ms, cursors.clone()));
                     net.push(at, EventKind::BeaconArrive(cursors));
                 }
                 net.push(now_ms + TURN_MS, EventKind::ReceiverTick);
@@ -642,4 +667,45 @@ fn spacing_still_recovers_isolated_loss_within_dense_carries() {
          recovered by the dense carries",
         stats.percentile(1.0),
     );
+}
+
+/// A client uplink whose every datagram ack back is lost leaves its window to
+/// the beacon alone. With the relay pacing that beacon to 150 ms, the window
+/// must still stay bounded by what the client produces in one pacing interval
+/// plus a receiver tick and a round trip, and nothing may go undelivered.
+#[test]
+fn a_paced_beacon_alone_bounds_the_window_when_every_datagram_ack_is_lost() {
+    const PACE_MS: f64 = 150.0;
+    const OWD_MS: f64 = 8.0;
+    let scenario = Scenario {
+        name: "reverse-acks-lost",
+        duration_ms: 30_000.0,
+        fresh_per_tick: 1,
+        episode_window: None,
+        forward: clean_path,
+        reverse: || PathModel {
+            owd_ms: OWD_MS,
+            bloat: None,
+            loss: LossModel::Iid(1.0),
+            bottleneck: None,
+        },
+        sender: SenderModel::CONTINUOUS,
+    };
+    // A turn waits up to a pacing interval plus a receiver tick for the
+    // shipment that confirms it, and a round trip for that shipment to land;
+    // one more tick covers where in the tick each event falls.
+    let bound_ms = PACE_MS + 2.0 * TURN_MS + 2.0 * OWD_MS;
+    let bound = (bound_ms / TURN_MS).ceil() as usize * scenario.fresh_per_tick as usize;
+    for seed in [0xC0FFEE_u64, 0xBEEF, 0xF00D_5EED] {
+        let stats = run_paced(&scenario, RecarryPolicy::default(), seed, Some(PACE_MS));
+        assert!(
+            stats.max_in_flight <= bound,
+            "seed {seed}: the window reached {} payloads (bound {bound})",
+            stats.max_in_flight,
+        );
+        assert_eq!(
+            stats.undelivered, 0,
+            "seed {seed}: payloads left undelivered"
+        );
+    }
 }

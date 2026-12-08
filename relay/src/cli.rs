@@ -201,4 +201,19 @@ pub(crate) struct Cli {
     /// this exists to prevent.
     #[arg(long, env = "RELAY_SILENT_SLOT_WINDOW_SECS", default_value_t = 10)]
     pub(crate) silent_slot_window_secs: u64,
+
+    /// The minimum spacing, in milliseconds, between this relay's ack-beacon
+    /// writes to one client. `0` (the default) pushes the client's
+    /// delivered-through cursor on every advance, one small packet per turn the
+    /// client sends. A non-zero value writes an advance at once only when the
+    /// last write is at least this old, and otherwise folds it into one
+    /// trailing write this long after the last, which always goes out. It
+    /// trades fewer beacon packets on the relay's egress for the client
+    /// force-retiring its unacked window up to this much later when the packet
+    /// acks on the datagram path are not arriving; while they are, those acks
+    /// retire the window and the beacon is redundant. Keep it to a few turns
+    /// (e.g. 150): the longer it is, the more a client re-carries under
+    /// reverse-path loss. Clients' own beacons are unaffected.
+    #[arg(long, env = "RELAY_BEACON_MIN_INTERVAL_MS", default_value_t = 0)]
+    pub(crate) beacon_min_interval_ms: u64,
 }

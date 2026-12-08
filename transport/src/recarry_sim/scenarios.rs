@@ -82,6 +82,8 @@ pub(super) struct RunStats {
     pub(super) flush_packets: u64,
     pub(super) flush_bytes: f64,
     pub(super) max_flush_packet_bytes: usize,
+    /// The sender's largest unacked window, sampled after each turn tick.
+    pub(super) max_in_flight: usize,
 }
 
 pub(super) fn percentile(values: &[f64], p: f64) -> f64 {
@@ -142,6 +144,7 @@ impl RunStats {
         self.max_flush_packet_bytes = self
             .max_flush_packet_bytes
             .max(other.max_flush_packet_bytes);
+        self.max_in_flight = self.max_in_flight.max(other.max_in_flight);
         self.backlog_clear_after_ms =
             match (self.backlog_clear_after_ms, other.backlog_clear_after_ms) {
                 (Some(a), Some(b)) => Some(a.max(b)),

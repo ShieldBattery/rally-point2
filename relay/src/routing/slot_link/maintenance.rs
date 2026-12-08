@@ -1,6 +1,7 @@
 //! The serve loop's timer and signal arms: the maintenance flush that keeps a
-//! quiet link's acks and retransmits moving, the pre-start conditions sampler,
-//! and the two shutdown signals a slot can be woken by.
+//! quiet link's acks and retransmits moving, a paced beacon's trailing write,
+//! the pre-start conditions sampler, and the two shutdown signals a slot can be
+//! woken by.
 
 use super::*;
 
@@ -32,6 +33,20 @@ pub(super) fn maintenance_flush(link: &mut Link, ctx: &mut SlotLinkCtx) -> Contr
     }
     ctx.flush_deadline = Instant::now() + FLUSH_INTERVAL;
     ControlFlow::Continue(())
+}
+
+/// A paced beacon's trailing write: writes whatever the delivered-through
+/// cursor has reached now, which covers every advance deferred since the last
+/// write. It runs whether or not more datagrams arrive, so the client's last
+/// turn before it goes quiet is still confirmed.
+pub(super) async fn beacon_trailing_write(link: &Link, ctx: &mut SlotLinkCtx) {
+    ctx.beacon_pacer.on_deadline(Instant::now().into_std());
+    if let Some(cursor) = link.delivered_through(ctx.slot) {
+        ctx.beacon_cursor_paced = ctx.beacon_cursor_paced.max(Some(cursor));
+        ctx.beacon_writer
+            .flush(&mut ctx.beacon_send, std::iter::once((ctx.slot, cursor)))
+            .await;
+    }
 }
 
 /// The pre-start conditions sampler's tick.

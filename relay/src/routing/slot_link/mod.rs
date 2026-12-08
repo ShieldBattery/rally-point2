@@ -11,7 +11,7 @@ use super::*;
 
 use std::ops::ControlFlow;
 
-use rally_point_transport::beacon::{BeaconWriter, spawn_beacon_reader};
+use rally_point_transport::beacon::{BeaconPace, BeaconPacer, BeaconWriter, spawn_beacon_reader};
 use rally_point_transport::control::ControlInbound;
 use rally_point_transport::noq::VarInt;
 use rally_point_transport::{Link, LinkError, Received};
@@ -72,6 +72,12 @@ pub(super) struct SlotLinkCtx {
     /// The relay's half of the ack-beacon side-channel.
     beacon_send: rally_point_transport::noq::SendStream,
     beacon_writer: BeaconWriter,
+    /// Spaces the beacon writes when the relay is configured to; unpaced, it
+    /// lets every advance through.
+    beacon_pacer: BeaconPacer,
+    /// The newest cursor reported to a paced `beacon_pacer`, so only a real
+    /// advance counts against its interval. Unused while unpaced.
+    beacon_cursor_paced: Option<u64>,
     delivery_share: crate::consensus::delivery::CursorShare,
     /// Whether we've received from this client since we last sent it a packet.
     acks_owed: bool,
@@ -179,6 +185,7 @@ pub async fn run_slot_link(
                 side_channels,
                 turn_ring,
                 load_fence,
+                beacon_min_interval,
                 ..
             },
         ..
@@ -388,6 +395,8 @@ pub async fn run_slot_link(
         control_send,
         beacon_send,
         beacon_writer,
+        beacon_pacer: BeaconPacer::new(beacon_min_interval),
+        beacon_cursor_paced: None,
         delivery_share,
         acks_owed,
         flush_deadline,
@@ -410,6 +419,9 @@ pub async fn run_slot_link(
     }
 
     'serve: loop {
+        // When a paced beacon's trailing write is due. Always `None` while
+        // unpaced, so that arm never runs.
+        let beacon_due = ctx.beacon_pacer.deadline().map(Instant::from_std);
         tokio::select! {
             received = link.recv() => {
                 if inbound::handle_received(&mut link, &mut ctx, received)
@@ -638,6 +650,13 @@ pub async fn run_slot_link(
                 if maintenance::maintenance_flush(&mut link, &mut ctx).is_break() {
                     break 'serve;
                 }
+            }
+            // A paced beacon's trailing write: an advance was held back to
+            // space the writes out, and this is what carries it. The
+            // fallback instant only fills the expression a disabled branch
+            // still evaluates; the guard keeps it from ever being polled.
+            _ = sleep_until(beacon_due.unwrap_or(ctx.flush_deadline)), if beacon_due.is_some() => {
+                maintenance::beacon_trailing_write(&link, &mut ctx).await;
             }
             _ = sleep_until(ctx.pre_start_deadline), if ctx.pre_start_sampling => {
                 maintenance::resample_pre_start(&link, &mut ctx);

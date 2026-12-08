@@ -41,6 +41,9 @@ pub struct Tunables {
     /// How long after a session starts its region-label map is released to the
     /// local clients.
     pub region_release_delay: Duration,
+    /// The minimum spacing between this relay's ack-beacon writes to one
+    /// client. Zero pushes the cursor on every advance.
+    pub beacon_min_interval: Duration,
 }
 
 impl Default for Tunables {
@@ -51,6 +54,7 @@ impl Default for Tunables {
             provisional_window: crate::session::provisional::PROVISIONAL_WINDOW,
             journal_max_sessions: crate::session::provisional_turns::MAX_JOURNALED_SESSIONS,
             region_release_delay: crate::consensus::REGION_LABEL_RELEASE_DELAY,
+            beacon_min_interval: Duration::ZERO,
         }
     }
 }
@@ -129,6 +133,11 @@ pub struct SessionState {
     /// because the slot-link tasks — where the clients' acks land — are the ones
     /// already carrying this bundle. See [`crate::coordinator::load_fence`].
     pub load_fence: LoadStateFence,
+    /// The minimum spacing between ack-beacon writes on each client link
+    /// ([`Tunables::beacon_min_interval`]). Not a per-session store: it rides
+    /// here because the slot-link tasks that pace their writes by it already
+    /// carry this bundle.
+    pub beacon_min_interval: Duration,
 }
 
 impl Default for SessionState {
@@ -157,6 +166,7 @@ impl SessionState {
                 tunables.journal_max_sessions,
             ),
             load_fence: LoadStateFence::new(),
+            beacon_min_interval: tunables.beacon_min_interval,
         }
     }
 }

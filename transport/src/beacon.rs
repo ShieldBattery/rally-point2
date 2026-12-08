@@ -12,12 +12,16 @@
 //! module: the reader task assembles complete frames off a dedicated read-loop
 //! (never a `read_exact` dropped mid-frame inside a `select!`), and
 //! [`BeaconWriter`] pushes only on advance so a healthy link sends nothing.
+//! [`BeaconPacer`] lets a sender space those pushes out, deferring an advance
+//! that lands too soon after the last write to one trailing write rather than
+//! ever dropping it.
 //!
 //! See `proto::beacon` for the wire frame these helpers read and write.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
 
 use rally_point_proto::beacon;
 use rally_point_proto::ids::SlotId;
@@ -141,6 +145,95 @@ impl BeaconWriter {
                 .expect("BeaconWriter only buffers frames produced by encode_frame");
             self.last_sent.insert(slot, cursor);
         }
+    }
+}
+
+/// What a [`BeaconPacer`] says to do about a cursor that just advanced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BeaconPace {
+    /// Write the current cursor now.
+    WriteNow,
+    /// Hold it: [`BeaconPacer::deadline`] names when the trailing write that
+    /// carries it is due.
+    Deferred,
+}
+
+/// Optional minimum spacing between one link's beacon writes.
+///
+/// Each beacon write leaves as its own small packet, so a sender whose cursor
+/// advances on every received turn pays a packet per turn even when the
+/// datagram path's own acks are already retiring the peer's window. The pacer
+/// writes an advance at once when the last write is at least `min_interval`
+/// old, and otherwise defers it to a single trailing write at
+/// `last write + min_interval`, which carries whatever the cursor has reached
+/// by then. The trailing write is never skipped: the newest cursor before
+/// traffic stops has no successor, and on a link whose datagram acks are being
+/// lost it may be the only thing that retires the peer's window.
+///
+/// A zero interval is unpaced: every advance is written at once and no
+/// deadline is ever armed. Pure state over caller-supplied instants, so it
+/// works under any clock and is tested without a runtime.
+#[derive(Debug, Clone)]
+pub struct BeaconPacer {
+    min_interval: Duration,
+    /// When the last write went out, if any has.
+    last_write: Option<Instant>,
+    /// Whether an advance is waiting for the trailing write.
+    trailing_due: bool,
+}
+
+impl BeaconPacer {
+    /// A pacer spacing writes at least `min_interval` apart; zero disables it.
+    pub fn new(min_interval: Duration) -> Self {
+        BeaconPacer {
+            min_interval,
+            last_write: None,
+            trailing_due: false,
+        }
+    }
+
+    /// Whether this pacer spaces writes at all.
+    pub fn is_paced(&self) -> bool {
+        !self.min_interval.is_zero()
+    }
+
+    /// Reports a cursor advance at `now`. On [`BeaconPace::WriteNow`] the
+    /// caller writes the current cursor, which also satisfies any trailing
+    /// write that was pending. On [`BeaconPace::Deferred`] it writes nothing
+    /// and waits for [`deadline`](Self::deadline).
+    pub fn on_advance(&mut self, now: Instant) -> BeaconPace {
+        if !self.is_paced() {
+            return BeaconPace::WriteNow;
+        }
+        // An interval too large to add to an instant falls back to writing at
+        // once: spacing too little is only a cost, never a lost cursor.
+        let next_allowed = self
+            .last_write
+            .and_then(|last| last.checked_add(self.min_interval));
+        if next_allowed.is_some_and(|next| now < next) {
+            self.trailing_due = true;
+            return BeaconPace::Deferred;
+        }
+        self.last_write = Some(now);
+        self.trailing_due = false;
+        BeaconPace::WriteNow
+    }
+
+    /// When the trailing write is due, or `None` while nothing is deferred.
+    pub fn deadline(&self) -> Option<Instant> {
+        if !self.trailing_due {
+            return None;
+        }
+        // `on_advance` deferred only after this same sum succeeded.
+        self.last_write
+            .and_then(|last| last.checked_add(self.min_interval))
+    }
+
+    /// Records that the trailing write went out at `now`; the caller writes
+    /// the current cursor.
+    pub fn on_deadline(&mut self, now: Instant) {
+        self.last_write = Some(now);
+        self.trailing_due = false;
     }
 }
 
@@ -385,5 +478,93 @@ mod tests {
             second, None,
             "an ended reader with nothing pending is terminal"
         );
+    }
+
+    const PACE: Duration = Duration::from_millis(150);
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    #[test]
+    fn an_unpaced_pacer_writes_every_advance_and_never_arms_a_deadline() {
+        let mut pacer = BeaconPacer::new(Duration::ZERO);
+        let t0 = Instant::now();
+        assert!(!pacer.is_paced());
+        for offset in [0, 0, 1, 1, 2, 500] {
+            assert_eq!(pacer.on_advance(t0 + ms(offset)), BeaconPace::WriteNow);
+            assert_eq!(pacer.deadline(), None);
+        }
+    }
+
+    #[test]
+    fn a_paced_pacer_writes_the_leading_edge_at_once() {
+        let mut pacer = BeaconPacer::new(PACE);
+        let t0 = Instant::now();
+        assert_eq!(pacer.on_advance(t0), BeaconPace::WriteNow);
+        assert_eq!(pacer.deadline(), None, "nothing is deferred yet");
+    }
+
+    #[test]
+    fn a_burst_inside_one_interval_collapses_to_one_trailing_write() {
+        let mut pacer = BeaconPacer::new(PACE);
+        let t0 = Instant::now();
+        assert_eq!(pacer.on_advance(t0), BeaconPace::WriteNow);
+        for offset in [1, 40, 80, 120, 149] {
+            assert_eq!(pacer.on_advance(t0 + ms(offset)), BeaconPace::Deferred);
+            assert_eq!(
+                pacer.deadline(),
+                Some(t0 + PACE),
+                "every deferral shares the one deadline a full interval after the write",
+            );
+        }
+        pacer.on_deadline(t0 + PACE);
+        assert_eq!(pacer.deadline(), None, "the trailing write satisfied it");
+        // The trailing write is a write: an advance right after it waits again.
+        assert_eq!(pacer.on_advance(t0 + ms(160)), BeaconPace::Deferred);
+        assert_eq!(pacer.deadline(), Some(t0 + PACE + PACE));
+    }
+
+    #[test]
+    fn an_advance_past_the_interval_after_a_trailing_write_is_immediate() {
+        let mut pacer = BeaconPacer::new(PACE);
+        let t0 = Instant::now();
+        pacer.on_advance(t0);
+        pacer.on_advance(t0 + ms(10));
+        pacer.on_deadline(t0 + PACE);
+        let later = t0 + PACE + PACE;
+        assert_eq!(pacer.on_advance(later), BeaconPace::WriteNow);
+        assert_eq!(pacer.deadline(), None);
+        assert_eq!(pacer.on_advance(later + ms(1)), BeaconPace::Deferred);
+        assert_eq!(pacer.deadline(), Some(later + PACE));
+    }
+
+    /// A deferred advance has no other way out than the trailing write, so its
+    /// deadline must stay armed however much time passes until the caller
+    /// performs it.
+    #[test]
+    fn a_deferred_advance_stays_armed_until_its_trailing_write() {
+        let mut pacer = BeaconPacer::new(PACE);
+        let t0 = Instant::now();
+        pacer.on_advance(t0);
+        assert_eq!(pacer.on_advance(t0 + ms(5)), BeaconPace::Deferred);
+        // Reading the deadline, late or repeatedly, never clears it.
+        for _ in 0..3 {
+            assert_eq!(pacer.deadline(), Some(t0 + PACE));
+        }
+        // An advance that arrives after the deadline passed but before the
+        // trailing write ran writes at once, and that write carries the
+        // deferred cursor with it, so nothing is left pending.
+        assert_eq!(pacer.on_advance(t0 + ms(400)), BeaconPace::WriteNow);
+        assert_eq!(pacer.deadline(), None);
+    }
+
+    #[test]
+    fn an_interval_too_large_for_the_clock_writes_at_once() {
+        let mut pacer = BeaconPacer::new(Duration::MAX);
+        let t0 = Instant::now();
+        assert_eq!(pacer.on_advance(t0), BeaconPace::WriteNow);
+        assert_eq!(pacer.on_advance(t0 + ms(1)), BeaconPace::WriteNow);
+        assert_eq!(pacer.deadline(), None);
     }
 }

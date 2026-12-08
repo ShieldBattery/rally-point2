@@ -12,6 +12,7 @@ mod common;
 mod helpers;
 
 mod auth;
+mod beacon_pacing;
 mod connectivity;
 mod desync_eviction;
 mod drop_holds;

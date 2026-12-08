@@ -145,7 +145,12 @@ redundantly-packed payloads.
     single global cursor would retire one slot's seqs against another's. The cursor advances exactly
     when the peer is keeping up, so the beacon retires the turns the peer confirmed it got — never the
     ones it didn't. Push-on-advance, not a timer: a healthy link with a static receive prefix sends
-    nothing.
+    nothing. The client pushes on every advance. The relay may pace its writes (`--beacon-min-interval-ms`,
+    off by default): an advance inside the interval is folded into one trailing write at its end, which
+    always goes out, since the last cursor before traffic stops has no successor. Pacing pays because each
+    write is its own packet on the relay's billed egress, and in healthy play the packet acks riding the
+    relay's forwarded turns already retire the client's window; the beacon matters only when those acks
+    are lost, and then a cursor up to one interval late still bounds the window.
   - A **hard cap** (`UNACKED_WINDOW_CAP`) handles *forward*-path sustained loss — the peer genuinely
     receives slower than the local endpoint produces, so even with the beacon the window grows (the
     beacon can only retire what the peer *got*). When `payloads_in_flight` crosses the cap the driver

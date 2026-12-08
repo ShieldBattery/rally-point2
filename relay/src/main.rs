@@ -129,7 +129,19 @@ async fn main() -> Result<()> {
     };
 
     let sessions: Sessions = Arc::default();
-    let mesh_state = mesh::MeshState::default();
+    let beacon_min_interval = Duration::from_millis(cli.beacon_min_interval_ms);
+    if !beacon_min_interval.is_zero() {
+        tracing::info!(
+            interval_ms = cli.beacon_min_interval_ms,
+            "pacing ack-beacon writes to clients",
+        );
+    }
+    let mesh_state = mesh::MeshState::new(rally_point_relay::session::SessionState::with_tunables(
+        rally_point_relay::session::Tunables {
+            beacon_min_interval,
+            ..rally_point_relay::session::Tunables::default()
+        },
+    ));
 
     // Shared observable of the coordinator control connection: the coordinator
     // client's writer refreshes its outbound queue depths and its reader refreshes the

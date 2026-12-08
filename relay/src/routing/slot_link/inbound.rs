@@ -26,7 +26,8 @@ pub(super) fn measure_lead(ctx: &SlotLinkCtx, seq: u64, received_at: std::time::
 
 /// Handles one datagram received from this client: sample the path, validate and
 /// fan out every fresh turn, feed the send-phase controller, and push the
-/// advanced delivered-through cursor back over the beacon stream.
+/// advanced delivered-through cursor back over the beacon stream (or, paced,
+/// leave it to the trailing write).
 pub(super) async fn handle_received(
     link: &mut Link,
     ctx: &mut SlotLinkCtx,
@@ -143,15 +144,7 @@ pub(super) async fn handle_received(
             fan_out_phase_directives(&ctx.sessions, &ctx.key, &corrections);
         }
     }
-    // Push the advanced delivered-through cursor to the client so it can
-    // force-advance its unacked window. The relay receives only this
-    // client's own slot, so one per-slot cursor suffices. Push only on
-    // advance.
-    if let Some(cursor) = link.delivered_through(ctx.slot) {
-        ctx.beacon_writer
-            .flush(&mut ctx.beacon_send, std::iter::once((ctx.slot, cursor)))
-            .await;
-    }
+    push_beacon_cursor(link, ctx).await;
     if link.payloads_in_flight() > UNACKED_WINDOW_CAP {
         tracing::warn!(
             tenant = ctx.key.tenant.as_ref(),
@@ -175,6 +168,39 @@ pub(super) async fn handle_received(
         return ControlFlow::Break(());
     }
     ControlFlow::Continue(())
+}
+
+/// Pushes this slot's delivered-through cursor to the client so it can
+/// force-retire its unacked window up to it. The relay receives only this
+/// client's own slot, so one per-slot cursor suffices, and the writer sends
+/// only a cursor that advanced.
+///
+/// Unpaced, every advance is written straight away. Paced, an advance landing
+/// within the interval of the last write is left to the trailing write the
+/// serve loop runs at the pacer's deadline. Spacing these out is worth it
+/// because each write leaves as its own packet on the relay's billed egress,
+/// and while the client's acks are getting through, the packet acks riding the
+/// relay's forwarded turns already retire the client's window; the beacon only
+/// carries that load when those acks are being lost, and then a cursor up to
+/// one interval late still bounds the window.
+async fn push_beacon_cursor(link: &Link, ctx: &mut SlotLinkCtx) {
+    let Some(cursor) = link.delivered_through(ctx.slot) else {
+        return;
+    };
+    if ctx.beacon_pacer.is_paced() {
+        // A datagram that delivered nothing new (ack-only, or only re-carried
+        // copies) is no advance, and must not spend the pacer's leading edge.
+        if ctx.beacon_cursor_paced.is_some_and(|paced| paced >= cursor) {
+            return;
+        }
+        ctx.beacon_cursor_paced = Some(cursor);
+        if ctx.beacon_pacer.on_advance(Instant::now().into_std()) == BeaconPace::Deferred {
+            return;
+        }
+    }
+    ctx.beacon_writer
+        .flush(&mut ctx.beacon_send, std::iter::once((ctx.slot, cursor)))
+        .await;
 }
 
 /// Handles one payload another slot forwarded to this client: send it as a
