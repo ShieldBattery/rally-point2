@@ -17,11 +17,10 @@ use rally_point_proto::ids::{RelayId, SessionId, SlotId};
 use rally_point_proto::version::ProtocolVersion;
 use rally_point_relay::coordinator;
 use rally_point_relay::mesh::control::MeshControl;
-use rustls_pki_types::PrivateKeyDer;
 
 use crate::common::{
     CoordinatorBuilder, connect_and_send_hello, expect_close, expect_closed_unserved,
-    expect_identity_challenge, prove_identity, read_to_descriptors, relay_key,
+    expect_identity_challenge, prove_identity, read_to_descriptors, relay_key, self_signed,
 };
 use crate::helpers::*;
 
@@ -267,9 +266,7 @@ async fn a_newer_relay_with_an_overlapping_window_downgrades_and_enrolls() {
     // sessions.
     let (base_url, setup) = serve_coordinator_exposing_setup(&[]).await;
 
-    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
-    let cert_der = cert.cert.der().to_vec();
-    let identity_key = PrivateKeyDer::try_from(cert.signing_key.serialize_der()).unwrap();
+    let (cert_der, identity_key) = self_signed();
 
     let hello = RelayHello::new(
         RelayId(9),

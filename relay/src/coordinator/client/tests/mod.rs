@@ -330,14 +330,13 @@ fn drain_hello() -> RelayHello {
 }
 
 /// A private key for the `identity_key` these stand-in-coordinator tests
-/// pass. `rcgen`'s default is an ECDSA P-256 key, which [`sign_enroll_proof`]
+/// pass. The relay's own self-signed key is one [`sign_enroll_proof`]
 /// can sign, so [`accept_enroll`]'s challenge is answered with a valid
 /// `IdentityProof`. The stand-in coordinators don't *verify* the signature —
 /// they only assert the proof frame arrives in the right order — so any
 /// signable key suffices.
 fn throwaway_identity_key() -> PrivateKeyDer<'static> {
-    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
-    PrivateKeyDer::try_from(cert.signing_key.serialize_der()).unwrap()
+    crate::config::self_signed_cert().unwrap().key
 }
 
 /// Drives the coordinator side of the enroll proof-of-possession handshake on

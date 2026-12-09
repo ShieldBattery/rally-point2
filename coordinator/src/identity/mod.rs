@@ -19,7 +19,7 @@ use webpki::EndEntityCert;
 /// The signature-verification algorithms this coordinator accepts for a
 /// relay's enroll certificate, tried in turn — exactly the algorithms
 /// `rally-point-relay`'s certificate loading can produce: ECDSA P-256
-/// (`config::self_signed_cert`'s `rcgen` default) and Ed25519 (loadable from a
+/// (what `config::self_signed_cert` generates) and Ed25519 (loadable from a
 /// PEM-supplied PKCS#8 key via `config::load_cert`, which places no algorithm
 /// restriction of its own on the key it parses). Any other key algorithm —
 /// RSA in particular, also technically loadable via PKCS#8 — is refused: a

@@ -38,11 +38,21 @@ pub struct SelfSignedCert {
 
 /// Generates a self-signed certificate for `localhost`, for dev/loopback. A
 /// client connecting to `localhost` will trust the relay if it pins this cert.
+///
+/// The key is ECDSA P-256, named explicitly rather than left to `rcgen`'s
+/// default: this key also signs the relay's enroll proof-of-possession, and the
+/// signer and the coordinator's verifier accept only P-256 and Ed25519. A
+/// default that moved to another curve would leave a self-signed relay unable
+/// to enroll.
 pub fn self_signed_cert() -> color_eyre::Result<SelfSignedCert> {
-    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
-        .map_err(|e| color_eyre::eyre::eyre!("generating self-signed cert: {e}"))?;
-    let cert_der = cert.cert.der().clone();
-    let key_der = PrivateKeyDer::try_from(cert.signing_key.serialize_der()).unwrap();
+    let generating = |e| color_eyre::eyre::eyre!("generating self-signed cert: {e}");
+    let signing_key =
+        rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).map_err(generating)?;
+    let cert = rcgen::CertificateParams::new(vec!["localhost".to_owned()])
+        .and_then(|params| params.self_signed(&signing_key))
+        .map_err(generating)?;
+    let cert_der = cert.der().clone();
+    let key_der = PrivateKeyDer::try_from(signing_key.serialize_der()).unwrap();
     Ok(SelfSignedCert {
         chain: vec![cert_der.clone()],
         key: key_der,
@@ -289,6 +299,16 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::*;
+
+    #[test]
+    fn a_self_signed_key_can_sign_an_enroll_proof() {
+        let cert = self_signed_cert().unwrap();
+        let proof = crate::coordinator::client::sign_enroll_proof(&cert.key, &[7; 32]);
+        assert!(
+            proof.is_some(),
+            "the self-signed key must be one the enroll proof signer supports",
+        );
+    }
 
     fn pem_cert_and_key() -> (String, String) {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();

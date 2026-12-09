@@ -559,8 +559,8 @@ pub(super) fn classify_control_close(
 ///
 /// The key is always PKCS#8 in this codebase — `config::self_signed_cert`'s
 /// `rcgen` key and `config::load_cert`'s PEM parser both only ever produce
-/// [`PrivateKeyDer::Pkcs8`] — and its algorithm is either ECDSA P-256 (the
-/// `rcgen` self-signed default) or Ed25519 (a PEM-supplied key), the same two
+/// [`PrivateKeyDer::Pkcs8`] — and its algorithm is either ECDSA P-256 (what
+/// the self-signed path generates) or Ed25519 (a PEM-supplied key), the same two
 /// algorithms the coordinator's verifier accepts. A PKCS#8 blob doesn't
 /// self-announce which one it encodes, so this tries ECDSA first, then
 /// Ed25519. Returns `None` for a key this relay's own cert loading could never

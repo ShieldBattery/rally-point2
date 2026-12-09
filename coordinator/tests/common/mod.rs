@@ -49,12 +49,11 @@ pub type ControlSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 /// A self-signed certificate (DER) plus its matching PKCS#8 private key — the
 /// pair a relay needs to answer an enroll proof-of-possession challenge. Each
-/// call mints a fresh, independent identity.
+/// call mints a fresh, independent identity, generated the way a relay
+/// generates its own so the key is one the enroll proof accepts.
 pub fn self_signed() -> (Vec<u8>, PrivateKeyDer<'static>) {
-    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
-    let cert_der = cert.cert.der().to_vec();
-    let key = PrivateKeyDer::try_from(cert.signing_key.serialize_der()).unwrap();
-    (cert_der, key)
+    let cert = rally_point_relay::config::self_signed_cert().unwrap();
+    (cert.ca.to_vec(), cert.key)
 }
 
 /// Relay id → (cert DER, PKCS#8 key DER), the per-id identity cache's contents.
@@ -78,8 +77,8 @@ fn relay_identity(id: u64) -> (Vec<u8>, Vec<u8>) {
         .unwrap()
         .entry(id)
         .or_insert_with(|| {
-            let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
-            (cert.cert.der().to_vec(), cert.signing_key.serialize_der())
+            let (cert_der, key) = self_signed();
+            (cert_der, key.secret_der().to_vec())
         })
         .clone()
 }
