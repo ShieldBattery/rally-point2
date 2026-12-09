@@ -55,7 +55,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Mutex, RecursiveRwLock};
 
 use crate::key::SessionKey;
 
@@ -82,9 +82,14 @@ struct GateState {
 /// One session's gate. The lock is the synchronization point: ingress holds
 /// the read side across its critical section, retirement takes the write side
 /// to mark.
+///
+/// The lock is the reader-biased kind, whose read side can be re-acquired by a
+/// thread already holding it even while a writer waits. An ordinary
+/// reader-writer lock parks a new reader behind a waiting writer, which would
+/// deadlock an ingress that re-enters its own session's gate.
 #[derive(Default)]
 struct SessionGate {
-    state: RwLock<GateState>,
+    state: RecursiveRwLock<GateState>,
     /// Set — permanently — when this INSTANCE is rotated out of the registry
     /// (a discard removed the map entry while someone might still hold the
     /// `Arc`). Every acquisition checks it after taking the lock and, on
@@ -132,7 +137,7 @@ impl SessionGates {
     pub fn with_ingress<R>(&self, key: &SessionKey, f: impl FnOnce() -> R) -> Option<R> {
         loop {
             let gate = self.gate(key);
-            let state = gate.state.read_recursive();
+            let state = gate.state.read();
             if gate.defunct.load(Ordering::SeqCst) {
                 continue;
             }
@@ -186,7 +191,7 @@ impl SessionGates {
             let Some(gate) = self.inner.lock().get(key).cloned() else {
                 return false;
             };
-            let state = gate.state.read_recursive();
+            let state = gate.state.read();
             if gate.defunct.load(Ordering::SeqCst) {
                 continue;
             }
@@ -220,7 +225,7 @@ impl SessionGates {
     /// Removes retired gates older than [`RETIRED_GATE_TTL`].
     ///
     /// Runs under the registry mutex, so each gate's state is probed with a
-    /// NON-BLOCKING read (`try_read_recursive`): waiting on a gate lock here
+    /// NON-BLOCKING read (`try_read`): waiting on a gate lock here
     /// would invert the gate→registry order — a rotation holds its gate's
     /// write side while it takes the registry to remove the entry, so a
     /// prune blocking on that gate while a rotation waits for the registry
@@ -239,7 +244,7 @@ impl SessionGates {
     fn prune_expired_with(&self, ttl: Duration) {
         let now = Instant::now();
         self.inner.lock().retain(|_, gate| {
-            let Some(state) = gate.state.try_read_recursive() else {
+            let Some(state) = gate.state.try_read() else {
                 return true;
             };
             let expired = state
