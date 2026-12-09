@@ -43,14 +43,12 @@ fn endpoints(legacy: bool) -> (noq::Endpoint, ClientEndpoint) {
 fn endpoints_with_alpn(alpn: Option<&[u8]>) -> (noq::Endpoint, ClientEndpoint) {
     let (chain, key, ca) = self_signed();
     let config = if let Some(alpn) = alpn {
-        let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(chain, key)
-        .unwrap();
+        let mut tls = rustls::ServerConfig::builder_with_provider(quic::ring_provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(chain, key)
+            .unwrap();
         // This peer offers exactly the selected older protocol.
         tls.alpn_protocols = vec![alpn.to_vec()];
         let crypto = noq::crypto::rustls::QuicServerConfig::try_from(tls).unwrap();

@@ -163,7 +163,14 @@ fn floored_transport_config() -> noq::TransportConfig {
 
 /// The ring crypto provider, constructed fresh so we never depend on a
 /// process-wide default having been installed.
-fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
+///
+/// rustls marks this provider deprecated only because ring has no post-quantum
+/// key exchange. It stays the provider here regardless: the alternative,
+/// aws-lc-rs, needs a C/NASM toolchain that the 32-bit Windows client build
+/// does without. Tests that build a QUIC TLS config by hand take their provider
+/// from here too, so the deprecation is acknowledged in this one place.
+pub fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    #[allow(deprecated)]
     Arc::new(rustls::crypto::ring::default_provider())
 }
 

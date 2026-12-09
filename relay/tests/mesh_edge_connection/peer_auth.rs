@@ -111,13 +111,12 @@ async fn expect_no_link(links: &mut mpsc::Receiver<LinkHandle>) {
 /// presents a certificate), so this builds the TLS config by hand, mirroring
 /// `quic.rs`'s own stale-ALPN tests.
 fn mesh_client_config_without_a_certificate(roots: rustls::RootCertStore) -> noq::ClientConfig {
-    let mut tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .unwrap()
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    let mut tls =
+        rustls::ClientConfig::builder_with_provider(rally_point_transport::quic::ring_provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
     tls.alpn_protocols = vec![rally_point_transport::quic::MESH_ALPN.to_vec()];
     let client =
         noq::crypto::rustls::QuicClientConfig::try_from(tls).expect("a valid TLS 1.3 config");

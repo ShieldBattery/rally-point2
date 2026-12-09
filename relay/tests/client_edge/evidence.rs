@@ -286,13 +286,12 @@ async fn legacy_protocol_still_obeys_the_required_policy() {
     install(&relay, session, &keypair(), vec![SlotId(0)]);
     let mut roots = rustls::RootCertStore::empty();
     roots.add(relay.ca.clone()).unwrap();
-    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .unwrap()
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    let mut tls =
+        rustls::ClientConfig::builder_with_provider(rally_point_transport::quic::ring_provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
     tls.alpn_protocols = vec![rally_point_transport::quic::LEGACY_ALPN.to_vec()];
     let endpoint = noq::Endpoint::client((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
     endpoint.set_default_client_config(noq::ClientConfig::new(Arc::new(
