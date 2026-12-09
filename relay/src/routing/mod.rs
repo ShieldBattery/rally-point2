@@ -165,14 +165,15 @@ type ConnectivityChange = (SlotId, bool, Option<u64>);
 /// healthy steady state, where the client confirms each turn before the next is
 /// forwarded and only the fresh turn is ever outstanding — so there the flush
 /// never fires while turns flow and costs no extra packets. It is *not* reset by
-/// a forward that left an older unacked turn uncarried (a near-MTU turn that
-/// filled the datagram, or one not yet due for a re-carry) or by an idle
-/// stretch; in those cases it fires and sends an ack-only packet that re-carries
-/// unacked turns oldest-first and folds in owed acks, so a client with no turns
-/// coming back (a lone slot, a quiet session, a stalled peer) still retires what it
-/// sent. It stays silent when nothing is unacked and no acks are owed. Set to a few
-/// turns at the 24-per-second turn rate: clear of ordinary jitter, while keeping
-/// retransmit latency and a one-way sender's backlog low.
+/// a forward that re-carried nothing while an older turn stays unacked (a
+/// near-MTU turn that left no room for the copy, or a copy not yet due for a
+/// re-carry) or by an idle stretch; in those cases it fires and sends an
+/// ack-only packet that re-carries unacked turns oldest-first and folds in owed
+/// acks, so a client with no turns coming back (a lone slot, a quiet session, a
+/// stalled peer) still retires what it sent. It stays silent when nothing is
+/// unacked and no acks are owed. Set to a few turns at the 24-per-second turn
+/// rate: clear of ordinary jitter, while keeping retransmit latency and a
+/// one-way sender's backlog low.
 pub(crate) const FLUSH_INTERVAL: Duration = Duration::from_millis(150);
 
 /// How often a slot's serve loop resamples its QUIC link conditions while the
@@ -183,6 +184,15 @@ pub(crate) const FLUSH_INTERVAL: Duration = Duration::from_millis(150);
 /// the handshake's first RTT. It stops the moment the session starts; the
 /// receive-driven sampler covers the game from there.
 const PRE_START_SAMPLE_INTERVAL: Duration = Duration::from_millis(500);
+
+/// How often a slot's serve loop looks for its session's `turns_complete` count
+/// while it has none: a link set up before its session had a decision-maker
+/// (admitted ahead of the descriptor) has nothing to stamp until one exists.
+/// This bounds how long after the decision-maker appears the link's packets
+/// start carrying the stamp. It runs on its own timer, independent of the
+/// maintenance flush, because a healthy turn stream keeps that flush resting
+/// indefinitely; it stops for good once the count is found.
+const TURNS_COMPLETE_LOOKUP_INTERVAL: Duration = Duration::from_millis(150);
 
 /// The hard ceiling on payloads forwarded to a client but not yet known-delivered.
 /// Mirrors the client's cap: under reverse-path loss (the client received the

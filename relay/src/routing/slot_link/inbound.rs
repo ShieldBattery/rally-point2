@@ -358,16 +358,23 @@ pub(super) fn handle_beacon_cursor(
 /// and the unacked window right after it (the fresh turn included).
 ///
 /// The flush exists to carry what the outbound stream is not carrying. A send
-/// that re-carried something has recovery riding the stream. A send that
-/// carried the whole unacked window — nothing was outstanding but the fresh
-/// turn itself, the steady state of a healthy link whose client confirms each
-/// turn before the next is forwarded — leaves a flush nothing to add: the next
-/// forwarded turn re-carries this one if it is still unacked, and if the
-/// stream stops here the flush still fires one interval after this send.
+/// that re-carried something has recovery riding the stream: redundancy packs
+/// the most overdue payload first, so whatever else is unacked heads a later
+/// send's redundancy in its turn. A send that carried the whole unacked window
+/// — nothing was outstanding but the fresh turn itself, the steady state of a
+/// healthy link whose client confirms each turn before the next is forwarded —
+/// leaves a flush nothing to add. If that turn is lost, the next forwarded turn
+/// re-carries it when its copy fits beside that turn; when it does not fit,
+/// that next send re-carries nothing with two payloads outstanding, so it
+/// leaves the timer running. A later forward with room for the copy still
+/// recovers it first; the flush, one interval after this send, is the fallback
+/// when none has by then. The flush fires at that same moment if the stream
+/// simply stops here.
 ///
 /// A send that re-carried nothing while older payloads stay unacked (none due
 /// under the carry spacing yet, or a wide head of line that did not fit beside
-/// the fresh turn) leaves the timer alone: the flush is what retransmits them.
+/// the fresh turn) leaves the timer alone: the flush is what retransmits them
+/// if no later forward does.
 pub(in crate::routing) fn forward_rests_flush(redundant: usize, in_flight: usize) -> bool {
     redundant > 0 || in_flight <= 1
 }

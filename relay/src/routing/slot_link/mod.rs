@@ -101,6 +101,8 @@ pub(super) struct SlotLinkCtx {
     /// (see `DecisionMaker::turns_complete_handle`). Taken from the decision-maker
     /// once it exists, so a send reads an atomic rather than taking its lock.
     turns_complete: Option<Arc<std::sync::atomic::AtomicU64>>,
+    /// When to look for `turns_complete` again; only armed while it is `None`.
+    turns_complete_lookup: Instant,
 }
 
 impl SlotLinkCtx {
@@ -407,6 +409,7 @@ pub async fn run_slot_link(
         game_started_reported,
         rollback_stats: rollback_stats::RollbackStatsAdmission::default(),
         turns_complete,
+        turns_complete_lookup: Instant::now() + TURNS_COMPLETE_LOOKUP_INTERVAL,
     };
 
     if setup::apply_resume_anchor(&mut link, &mut ctx, &mut resume_cursors).is_break() {
@@ -658,6 +661,9 @@ pub async fn run_slot_link(
             // still evaluates; the guard keeps it from ever being polled.
             _ = sleep_until(beacon_due.unwrap_or(ctx.flush_deadline)), if beacon_due.is_some() => {
                 maintenance::beacon_trailing_write(&link, &mut ctx).await;
+            }
+            _ = sleep_until(ctx.turns_complete_lookup), if ctx.turns_complete.is_none() => {
+                maintenance::look_up_turns_complete(&mut ctx);
             }
             _ = sleep_until(ctx.pre_start_deadline), if ctx.pre_start_sampling => {
                 maintenance::resample_pre_start(&link, &mut ctx);

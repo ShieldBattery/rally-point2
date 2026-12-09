@@ -135,10 +135,16 @@ redundantly-packed payloads.
   confirms each turn before the next is forwarded and only the fresh turn is outstanding — so on the
   relay it never fires while turns flow and costs no extra packets. The client pushes it out only on a
   re-carry, so on a healthy link its flush still fires on its interval and sends a packet whenever a
-  turn is in flight or acks are owed at that moment. Either way it fires when a turn left an older
-  unacked payload uncarried (a near-MTU turn, or one not yet due under the carry spacing), or the
-  link is idle, and re-carries the unacked payloads then — all of them the byte budget allows, since
-  the carry spacing gates only packets that carry a fresh payload.
+  turn is in flight or acks are owed at that moment. The next outbound turn recovers a lost one only
+  if the lost turn's copy fits beside it and is due under the carry spacing. A turn that re-carries
+  nothing while an older payload stays unacked (two near-MTU turns in a row, say) leaves the timer
+  running: a later turn with room for the copy still recovers it first, and the flush is the fallback,
+  retransmitting it one interval after the timer was last pushed when no turn has by then.
+  A re-carry of *any* payload pushes the timer, even when other unacked payloads were left behind:
+  the most overdue payload is always packed first, so the ones left over head a later turn's
+  redundancy, or ride the flush once a turn re-carries nothing. The flush also fires when the link
+  goes idle. When it fires it re-carries all the unacked payloads the byte budget allows, since the
+  carry spacing gates only packets that carry a fresh payload.
 - Under *sustained* loss where redundancy can't keep up, the unacked window is **capped** rather than
   grown without bound. Two mechanisms keep it bounded, each for a distinct failure:
 

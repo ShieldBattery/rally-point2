@@ -1,7 +1,7 @@
 //! The serve loop's timer and signal arms: the maintenance flush that keeps a
 //! quiet link's acks and retransmits moving, a paced beacon's trailing write,
-//! the pre-start conditions sampler, and the two shutdown signals a slot can be
-//! woken by.
+//! the lookup for a late session's `turns_complete` count, the pre-start
+//! conditions sampler, and the two shutdown signals a slot can be woken by.
 
 use super::*;
 
@@ -17,12 +17,10 @@ pub(super) fn maintenance_flush(link: &mut Link, ctx: &mut SlotLinkCtx) -> Contr
     // forwarded packets did not) and folds in any acks owed. This is what
     // retransmits a forwarded turn the fresh stream can't re-carry, and
     // what acks a client with no return traffic; it stays silent when
-    // nothing is unacked and nothing is owed.
-    // A link set up before its session had a decision-maker picks up the shared
-    // count here, off the per-packet path.
-    if ctx.turns_complete.is_none() {
-        ctx.turns_complete = ctx.decision_makers.turns_complete_handle(&ctx.key);
-    }
+    // nothing is unacked and nothing is owed. It stamps whatever
+    // `turns_complete` the link holds; acquiring that count is the lookup
+    // timer's job, not this one's, since a healthy stream keeps this flush
+    // from ever firing.
     if ctx.acks_owed || link.payloads_in_flight() > 0 {
         let stamp = ctx.turns_complete_stamp();
         if let Err(error) = send_packet(link, None, &ctx.flight_counters, stamp) {
@@ -46,6 +44,21 @@ pub(super) async fn beacon_trailing_write(link: &Link, ctx: &mut SlotLinkCtx) {
         ctx.beacon_writer
             .flush(&mut ctx.beacon_send, std::iter::once((ctx.slot, cursor)))
             .await;
+    }
+}
+
+/// Looks for the session's shared `turns_complete` count on a link that has
+/// none, re-arming one interval out while there is still none to find.
+///
+/// A link set up before its session had a decision-maker (admitted ahead of
+/// the descriptor) starts without the count and would otherwise stamp nothing
+/// for its whole life. The lookup takes the decision-makers' lock, so it runs
+/// on this timer rather than on every packet; once the count is found the arm's
+/// guard disarms it for good.
+pub(super) fn look_up_turns_complete(ctx: &mut SlotLinkCtx) {
+    ctx.turns_complete = ctx.decision_makers.turns_complete_handle(&ctx.key);
+    if ctx.turns_complete.is_none() {
+        ctx.turns_complete_lookup = Instant::now() + TURNS_COMPLETE_LOOKUP_INTERVAL;
     }
 }
 
