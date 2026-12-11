@@ -37,6 +37,18 @@ region_task_sizes = {
   eu-north = { cpu = 512, memory = 1024 }
 }
 
+# Relay ack-beacon pacing, rolled out a region at a time. A paced relay folds
+# its per-turn cursor writes to a client into at most one per interval, which
+# cut relay-to-client bytes by 18-24% in a measured 1v1. The cost is a client
+# retiring its unacked window up to an interval later while its datagram acks
+# are being lost. A region picks a change up at its next task launch, so it
+# reaches a running relay only when that relay is replaced (11-13 hours).
+#   sg — the first region: the busiest of the small ones (~400 client
+#        connections a day), so a surprise is bounded but would still show.
+region_beacon_min_interval_ms = {
+  sg = 150
+}
+
 # UDP/443 beside the primary relay port, for clients whose networks filter UDP
 # to it. Proven on staging: the low-port bind works and filtered clients win on
 # 443 after the dial race's stagger.
