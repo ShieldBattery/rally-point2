@@ -45,8 +45,14 @@ region_task_sizes = {
 # reaches a running relay only when that relay is replaced (11-13 hours).
 #   sg — the first region: the busiest of the small ones (~400 client
 #        connections a day), so a surprise is bounded but would still show.
+#        Its first paced weekend matched the unpaced baseline for stalls and
+#        drops and sent about 58 fewer bytes per client turn (7% of its bytes).
+#   sa-east — the mid-sized step before the largest regions: nearly three
+#        times sg's traffic, and the smallest relay-to-relay share of the
+#        mid-sized regions, so the saving is the easiest to read there.
 region_beacon_min_interval_ms = {
-  sg = 150
+  sg      = 150
+  sa-east = 150
 }
 
 # UDP/443 beside the primary relay port, for clients whose networks filter UDP
