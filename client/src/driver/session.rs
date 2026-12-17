@@ -323,14 +323,9 @@ impl LinkDriver {
                     outbound::send_newest_rollback_stats(&mut wire, state, seam).await;
                     state.announcer.force_send(&mut wire.control_send).await?;
                 }
-                // The peer pushed a per-slot delivered-through cursor over the beacon
-                // stream. The reader task already assembled the complete frame off a
-                // cancel-safe path, so receiving here can never be a partial read.
-                // `mpsc::Receiver::recv` is cancel-safe in select!. The
-                // `if wire.beacon_alive` precondition disables this branch once the
-                // reader task ends — otherwise `recv()` returns `None` on every poll,
-                // an always-ready future that would spin the loop at 100% CPU (the
-                // connection may still be up, so `link.recv()` wouldn't surface it).
+                // Coalesced per-slot delivered-through cursor from the cancel-safe
+                // beacon reader task. Gated on `wire.beacon_alive` so a closed
+                // reader doesn't spin `select!` on immediate `None`.
                 received = readers.beacon.recv(), if wire.beacon_alive => {
                     match received {
                         Some((slot, cursor)) => {

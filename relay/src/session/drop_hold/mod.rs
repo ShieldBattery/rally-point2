@@ -1,74 +1,25 @@
-//! Indefinite holds on the authority's synced-leave decision for a slot that
-//! *dropped* (its link died) rather than left cleanly, plus the per-requester
-//! rate cap on the manual drop requests that resolve those holds.
+//! Indefinite holds on the authority's synced-leave decision for dropped slots,
+//! per-requester `RequestDrop` rate caps, and abandoned-session force-decide
+//! timers.
 //!
-//! A dropped slot's departure is recorded and announced immediately (so every
-//! relay knows it left and survivors learn who disconnected), but the decision
-//! that removes it from lockstep — the permanent
-//! [`LeaveDirective`](rally_point_proto::messages::LeaveDirective) — is **never
-//! made automatically**. A disconnect drop is always a human decision: after a
-//! slot has been gone a while, any single surviving member sends a `RequestDrop`
-//! for it, and the session's authority relay honors that request once the hold
-//! has stood past [`DROP_UNLOCK`]. Until such a request arrives — which may be
-//! never — the slot stays held, the survivors stay stalled but alive, and the
-//! game waits on a person rather than a timer. A clean leave (the client
-//! announced its own intent) is never held: an F10 quit must unstall survivors
-//! at once.
+//! A dropped slot's departure is recorded immediately, but for ordinary
+//! disconnects and silent-slot evictions its permanent
+//! [`LeaveDirective`](rally_point_proto::messages::LeaveDirective) is **never
+//! auto-decided while survivors remain** — a surviving player must send
+//! `RequestDrop` after [`DROP_UNLOCK`]. (Clean `LeaveIntent` quits decide
+//! immediately, and rollback desync evictions deliberately bypass the wait by
+//! attempting home-side finalization on disconnect, falling back to a held drop
+//! if refused.) Holds are local, ephemeral `(session, slot) -> first_observed`
+//! markers, swept only once a slot's leave is decided so an undecided hold
+//! survives local roster emptying — both to keep authorizing reconnects for
+//! non-evicted, unsealed slots and to remain the clock/token that a drop
+//! decision (including for evicted slots, which are refused readmission) runs
+//! against.
 //!
-//! A hold is therefore just a marker — the instant the drop was first observed —
-//! not a timer. There is no task, no expiry, and no automatic firing. The
-//! marker's timestamp answers two questions: whether a slot is still an
-//! undecided drop ([`is_pending`](DropHolds::is_pending) /
-//! [`pending_slots`](DropHolds::pending_slots)), and how long it has stood
-//! ([`held_for`](DropHolds::held_for)), which the authority compares against
-//! [`DROP_UNLOCK`] before honoring a request. A duplicate drop signal for a slot
-//! already held keeps the original timestamp — the window never restarts.
-//!
-//! The holds are deliberately **local and ephemeral**, not replicated state. The
-//! durable record is the departure every relay already keeps (from
-//! `record_departure` / a mesh `SlotDeparted`); this only gates *whether and
-//! when* the relay that is currently authority decides against that record. Every
-//! relay marks its own hold when it observes the drop, so a failover does not lose
-//! the departure — the promoted authority re-derives it from the shared record on
-//! promotion, and each relay's leftover marker is a harmless read the next
-//! promotion or request consults. Because a hold never fires on its own, an ended
-//! session's leftover markers must be swept explicitly (see
-//! [`end_session`](DropHolds::end_session)), where the old timed hold's expiry
-//! would once have removed them.
-//!
-//! **The sweep must not discard a hold that is still the reconnect-admission
-//! token for an undecided drop.** A relay's local roster can empty — and
-//! [`end_session`](DropHolds::end_session) fire — at the very moment a hold is
-//! freshly marked (the last local slot disconnecting *is* what both creates its
-//! own hold and empties the roster, in the same teardown): a session split across
-//! relays hits this on every single disconnect, since each relay's local roster
-//! only ever holds the slots it is home to. So the sweep removes only holds whose
-//! slot's leave is **already decided** (an earlier honored request, or an earlier
-//! abandoned-session force-decide); an undecided hold survives to keep serving as
-//! the re-register admission check and the unlock clock, no matter how many times
-//! the local roster empties and refills around it. It is still memory-bounded: the
-//! abandoned-session timer decides every session-wide-empty session's remaining
-//! holds within [`ABANDONED_SESSION_TIMEOUT`], and deciding one there releases its
-//! hold too (see `routing::decide_and_broadcast_abandoned`), so nothing here
-//! outlives that window undecided.
-//!
-//! Release covers three orderings, and — because two of them can race a
-//! concurrent claimant for the very same hold — [`release`](DropHolds::release)
-//! reports whether it actually found and removed a pending entry, so every path
-//! that decides a leave off a hold treats that boolean as a claim: only the side
-//! that actually removed the entry may act on it, and a side that finds it
-//! already gone must stand down rather than decide (or resurrect) a departure
-//! for a slot that may already be live again. A clean-leave intent arriving
-//! while a drop's hold for the same slot is still pending releases the hold and
-//! decides immediately regardless of the claim — a clean leave is authoritative
-//! on its own, never contingent on a hold having existed — so the "left" outcome
-//! wins over the held "dropped" one. A client that re-registers while its drop
-//! is held claims the hold atomically with reinstating the slot (see
-//! [`take_if_pending`](DropHolds::take_if_pending)), rather than a separate
-//! release-then-reinstate whose gap a concurrent decide could land in. An
-//! honored manual request — whether from a live survivor's `RequestDrop` or the
-//! abandoned-session timer's force-decide — claims the hold before deciding
-//! against it, standing down if it lost the claim.
+//! Claiming a hold (`release` / `take_if_pending`) is atomic so a concurrent
+//! reconnect and drop decision cannot both act on the same hold; only when a
+//! started session goes globally empty does [`ABANDONED_SESSION_TIMEOUT`]
+//! force-decide remaining holds.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -116,88 +67,33 @@ struct AbandonTimer {
     generation: u64,
 }
 
-/// How long a dropped slot's hold must stand before the session's authority relay
-/// will honor a manual request to drop it.
-///
-/// This is the anti-grief *minimum*, not the normal-play experience: even a
-/// modified or malicious client cannot force a slot's removal before 30 s of
-/// sustained disconnection, no matter how fast it fires `RequestDrop`. The game
-/// client's own Drop button is a separate, higher bar — disabled and greyed out
-/// until 45 s from when *it* learned of the disconnect — so in ordinary play a
-/// legitimate click always lands comfortably past this floor. The 15 s gap between
-/// the two is deliberate margin, not slack this floor is tuned against: it exists
-/// so observation skew or a clock difference between the client and the relay can
-/// never make an already-enabled button's click bounce off a floor it should
-/// already have cleared.
+/// Anti-grief minimum hold before the authority honors a survivor's `RequestDrop`
+/// (the client UI enables its Drop button at 45s, giving 15s skew margin).
 pub const DROP_UNLOCK: Duration = Duration::from_secs(30);
 
-/// The drop-request rate cap's burst size: a requesting slot may send this many
-/// requests back-to-back before the limiter starts rejecting. Small, because a
-/// legitimate survivor clicks the drop button once (or twice, impatiently) — the
-/// cap exists only so a stuck or hostile client cannot flood the mesh with
-/// request broadcasts.
 const DROP_REQUEST_BURST: u32 = 2;
-
-/// The drop-request rate cap's refill: one additional token every this long, up to
-/// [`DROP_REQUEST_BURST`]. Loose enough for an impatient double-click, tight enough
-/// that a flooding client is throttled to one request every couple of seconds.
 const DROP_REQUEST_REFILL_INTERVAL: Duration = Duration::from_secs(2);
 
-/// How long a session with no live slots anywhere — every player's link dead — may
-/// stay held with undecided departures before those departures are decided
-/// automatically, closing the session out.
-///
-/// This is the one place a drop is decided without a human asking, and it is
-/// deliberately narrow: the no-auto-drop policy exists to protect a disconnected
-/// player *while other players remain* to make the call — a drop is their decision
-/// to keep waiting or to move on. With nobody connected there is no one to wrong
-/// and no one to ask; the game cannot resume, so the departures are decided and the
-/// session torn down rather than held forever. An occupied session never
-/// auto-decides — only a request does — no matter how long a slot has been gone.
-///
-/// Unlike a single-player drop, there is no surviving human here to deliberately
-/// keep waiting, so the window only has to outlast a realistic *shared* or
-/// *transient* blip — a relay restart, a common uplink hiccup — not a genuine
-/// decision to hold out. A reconnect completes within seconds of connectivity
-/// actually returning (and any slot re-registering cancels the timer outright), so
-/// 45 s is ample margin for that case while cleaning up a truly abandoned session
-/// well before it would otherwise sit idle for minutes; it also lines up with the
-/// game client's own 45 s drop-unlock, so no session outlives what a player at the
-/// keyboard could have decided for it anyway.
+/// Grace before force-deciding undecided departures when the session has zero
+/// live slots anywhere (cancelled on any reconnect).
 pub const ABANDONED_SESSION_TIMEOUT: Duration = Duration::from_secs(45);
 
-/// Per-relay registry of undecided drop holds and the per-requester rate cap on
-/// the manual requests that resolve them, keyed by the session and slot each
-/// concerns. Cheap to clone (an `Arc` around each shared map plus the unlock
-/// duration), so it rides in [`crate::mesh::MeshState`] alongside the other
-/// per-session registries and is handed to every task that observes a departure or
-/// a drop request.
+/// Per-relay registry of undecided drop holds, per-requester rate limiters, and
+/// abandoned-session timers. Cheap to clone (`Arc`-backed).
 #[derive(Clone)]
 pub struct DropHolds {
-    /// Live holds: a present entry means an undecided drop is pending for that
-    /// `(session, slot)`, with the instant it was first observed as the value.
     holds: Holds,
-    /// Per-requester token buckets for the drop-request rate cap.
+    /// Per-requester token buckets admitting `RequestDrop`.
     limiters: RequestLimiters,
-    /// Per-requester token buckets for rejection diagnostics. This is deliberately
-    /// separate from `limiters`: suppressing repeated explanations must never
-    /// change whether a `RequestDrop` itself is admitted.
+    /// Independent per-requester token buckets for rejection diagnostics so
+    /// log/event suppression never consumes legitimate `RequestDrop` tokens.
     rejection_limiters: RequestLimiters,
-    /// Live abandoned-session timers, one per fully-empty session that still has an
-    /// undecided departure. Deliberately kept out of [`end_session`](Self::end_session)'s
-    /// sweep: a timer arms exactly when this relay's last local slot leaves, so the
-    /// same teardown that sweeps holds must not also cancel the timer — the timer
-    /// self-removes on fire or is cancelled by a re-register.
+    /// Not swept by [`end_session`](Self::end_session) (armed when the last local
+    /// slot disconnects; self-removes on expiry or cancels on re-register).
     abandon_timers: AbandonTimers,
-    /// How long a hold must stand before the authority will honor a request to
-    /// drop it. A field rather than a bare use of [`DROP_UNLOCK`] so a test can
-    /// inject a tiny floor and drive the honor path without a real 30-second wait;
-    /// production builds it with [`DROP_UNLOCK`].
+    /// Injectable unlock floor (`DROP_UNLOCK` in production).
     unlock: Duration,
-    /// How long a session may stay empty session-wide with undecided departures
-    /// before they are decided automatically. A field for the same reason `unlock`
-    /// is — a test injects a tiny window rather than waiting the production 45 s;
-    /// production builds it with [`ABANDONED_SESSION_TIMEOUT`].
+    /// Injectable abandoned-session timeout (`ABANDONED_SESSION_TIMEOUT` in production).
     abandon_timeout: Duration,
     /// Monotonic id source for abandoned-session timers, so an expired timer
     /// can prove the registry entry it is about to remove is its own (see

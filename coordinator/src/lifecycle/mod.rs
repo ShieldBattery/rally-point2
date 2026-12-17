@@ -1,39 +1,22 @@
-//! Session lifecycle: per-session ordered webhook dispatch, the final
-//! `sessionClosed` signal, and the reap policies.
+//! Session lifecycle: per-session ordered webhook dispatch, `sessionClosed`
+//! emission, and reap policies.
 //!
-//! The coordinator sees three per-session facts flow up the relay control
-//! connections — a slot's result, a slot's departure, and a relay's
-//! `SessionClosed` — and holds the global picture of a game's end. This module
-//! owns what it does with that picture:
-//!
-//! - **Ordered dispatch.** Lifecycle webhooks for one `(tenant, session)` drain from
-//!   a single FIFO queue, one at a time; a notice's retry loop blocks the ones
-//!   behind it. Because `sessionClosed` is enqueued only after the all-relays-
-//!   closed condition, queue order alone guarantees a delivered `sessionClosed`
-//!   implies every earlier lifecycle notice was delivered or exhausted. Periodic
-//!   samples use a separate best-effort gate and can arrive after this signal;
-//!   they never change lifecycle state.
-//!
-//! - **`sessionClosed`.** The coordinator assigned each session's serving relay
-//!   set; when every one of them has reported `SessionClosed`, the final
-//!   `sessionClosed` webhook is enqueued (and the session's state is reaped).
-//!
-//! - **Reap policies.** From the accounting it already holds — a player slot is
-//!   *accounted* once it has a result or a departure — a **holdout reap** closes
-//!   the last silent player's link and a **linger reap** closes links left after
-//!   every player is accounted. Two slower bounds cover sessions that cannot
-//!   enter either path: one created but never joined, and one whose complete,
-//!   fresh relay heartbeats continuously prove every assigned roster empty. The
-//!   latter paths retire membership directly so stale descriptors cannot pin an
-//!   otherwise idle relay fleet above zero.
-//!
-//! A coordinator with a ledger persists each registered session's accumulated
-//! facts (see `persist.rs` and `crate::persist`) and restores them at startup,
-//! so a restart keeps the session's accounting, reaps, and `sessionClosed`. One
-//! without a ledger accepts restart amnesia: a departure/result webhook for a
-//! forgotten session still delivers (a webhook-only queue is created lazily),
-//! but its `sessionClosed` and reaps do not fire — the tenant's batch liveness
-//! probe is the backstop for those.
+//! - **Ordered dispatch:** Lifecycle webhooks for one `(tenant, session)` drain
+//!   from a single FIFO queue so a delivered `sessionClosed` implies every
+//!   earlier *enqueued* lifecycle notice was delivered or exhausted (ordinary
+//!   notices can be shed before enqueueing if the 128-slot queue is full).
+//!   Periodic evidence uses a separate best-effort gate and never alters
+//!   lifecycle state.
+//! - **`sessionClosed`:** Enqueued once every assigned serving relay reports
+//!   `SessionClosed`, retiring session state.
+//! - **Reap policies:** A player slot is *accounted* once it has a result or
+//!   departure. **Holdout reap** closes the last silent player's link; **linger
+//!   reap** closes remaining links after all players are accounted; **never-started**
+//!   and **empty-session** reaps retire membership directly so idle relays can
+//!   scale to zero.
+//! - **Persistence:** Ledger-backed coordinators persist and restore live
+//!   lifecycle facts across restarts; ledger-less coordinators deliver late
+//!   webhooks lazily without re-arming `sessionClosed` or reaps.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -52,149 +35,74 @@ use crate::notify::{self, NoticeDedup};
 use crate::session::SessionSetup;
 use crate::tenant::{NotifyConfig, TenantStore};
 
-/// How long a holdout slot may stay silent on a live link — all-but-one player
-/// accounted — before the coordinator closes its link.
+/// Grace before closing a silent holdout slot when all other players are accounted.
 pub const HOLDOUT_REAP_GRACE: Duration = Duration::from_secs(60);
 
-/// How long a session's stragglers may linger — all players accounted but links
-/// still open (`sessionClosed` not yet fired) — before the coordinator closes the
-/// slots with no departure record.
+/// Grace before closing remaining open links once all players are accounted.
 pub const LINGER_REAP_GRACE: Duration = Duration::from_secs(60);
 
-/// How long a webhook-only lifecycle state — one lazily created for a session
-/// this coordinator lifetime never registered (restart amnesia), so it has no
-/// serving relays and never receives a `SessionClosed` — may sit idle before it
-/// is reaped. Measured from the last webhook enqueued onto it, so a burst of a
-/// game's tail notices keeps it alive until they quiesce. Comfortably longer than
-/// a single webhook's whole retry span, so the entry's ordered queue has drained
-/// before it is removed. Without this such an entry (and its parked drain task)
-/// would leak for the process lifetime, one per in-flight game across a restart.
+/// Idle grace before reaping a lazily created webhook-only state (restart amnesia,
+/// no serving relays); exceeds one webhook's retry span.
 pub const WEBHOOK_ONLY_REAP_GRACE: Duration = Duration::from_secs(300);
 
-/// How long a freshly created session may sit with **no client ever having
-/// connected** — no relay heartbeat naming a connected slot for it, no
-/// accounting event — before the coordinator concludes nobody ever will and
-/// retires it. Comfortably covers realistic matchmaking-to-dial latency
-/// (queueing, retries, a slow client) while bounding an abandoned create's
-/// footprint — its lifecycle entry, its descriptors on every assigned relay,
-/// and the warm-relay demand those imply — to a bounded span rather than
-/// forever.
-///
-/// Deliberately NOT extended to the session's token lifetime. Tokens stay
-/// valid for hours so an active session can authenticate a later reconnect, but
-/// a client that connected has *started* the session (its first presence
-/// permanently disarms this particular reap), so this window never governs it.
-/// A separate all-relays-empty grace bounds fully abandoned started sessions.
-/// A session nothing ever dialed has no such client to protect, and holding
-/// its state for the token lifetime instead would pin its descriptors (and
-/// keep its assigned relays looking busy, blocking their scale-down) for
-/// hours per abandoned create. A straggler whose first-ever dial lands after
-/// this window finds the session gone — its still-valid token buys nothing —
-/// and falls back to its caller's create path, exactly as if the create had
-/// never happened.
+/// Grace before retiring a created session that no client ever joined (disarmed
+/// by first presence, `slotConnected`, or any accounting event).
 pub const NEVER_STARTED_REAP_GRACE: Duration = Duration::from_secs(15 * 60);
 
-/// How long a session that previously started may remain continuously empty on
-/// every assigned relay before the coordinator retires it. Relays normally close
-/// an abandoned session themselves within seconds; this longer window is a
-/// defense-in-depth bound for a missed close notice or a relay whose assigned
-/// slot never connected and therefore never produced a local roster transition.
-///
-/// Emptiness is accepted only from complete, generation-fenced heartbeat rosters
-/// and is re-checked when this timer fires. A reconnect, a partial/legacy roster,
-/// a re-home, any occupied roster, or a stale heartbeat resets the proof.
+/// Grace before retiring a started session whose complete, generation-fenced
+/// heartbeat rosters prove every assigned relay continuously empty. Any
+/// occupied, partial, stale, re-homed, or disconnected roster resets the proof.
 pub const EMPTY_SESSION_REAP_GRACE: Duration = Duration::from_secs(15 * 60);
 
-/// The longest gap between complete heartbeat rosters that may still count as
-/// continuous emptiness. This matches the active-presence freshness window and
-/// is comfortably above the relay's 10-second heartbeat cadence. Silence is
-/// unknown, never proof that a session is empty.
+/// Max age of a complete heartbeat roster that still counts as continuous
+/// emptiness (matches active-presence TTL; silence is never proof of emptiness).
 pub const EMPTY_ROSTER_FRESHNESS: Duration = Duration::from_secs(35);
 
-/// How long a retired session's load facts stay answerable by the load-state
-/// read, measured from its retirement. A tenant reads load state when its own load
-/// deadline expires, on the order of a minute and a half after it created the
-/// session, and may read again while it resolves the outcome; a session that
-/// closed right after its creation must still answer then. Five minutes outlasts
-/// that deadline plus the resolution window with wide margin, while bounding the
-/// records kept to the sessions that closed in the last few minutes.
+/// How long a retired session's start time and four load-progress ever-sets
+/// remain answerable via `POST /session/load-state` (in-memory only).
 pub const CLOSED_LOAD_FACTS_RETENTION: Duration = Duration::from_secs(5 * 60);
 
-/// One session's ordered dispatch queue's capacity. A session's genuine
-/// notice volume is small and bounded by its slot count: at most one
-/// departure and one result per slot (12 slots, BW's cap), a handful of
-/// desyncs, and the one terminal `sessionClosed`. This is sized with wide
-/// headroom over that — reachable only by a bug or abuse, never by an
-/// honest game — so [`Lifecycle::enqueue_webhook`]'s overflow drop (see its
-/// own doc) is a backstop, not a limit real traffic ever brushes against.
-/// One slot is implicitly reserved for the terminal job: an ordinary notice
-/// only ever fills the queue to `NOTICE_QUEUE_CAPACITY - 1`, so
-/// `sessionClosed` always finds room (see [`Lifecycle::push_terminal`]).
+/// Per-session ordered webhook queue cap. Ordinary notices stop at `capacity - 1`,
+/// reserving one slot for terminal `sessionClosed`.
 const NOTICE_QUEUE_CAPACITY: usize = 128;
 
-/// How many non-terminal notices this coordinator has ever dropped from a
-/// full session queue — process-wide, not per-session. Expected to stay at
-/// zero in production; a nonzero value means [`NOTICE_QUEUE_CAPACITY`] was
-/// actually reached, which given its headroom is itself worth alerting on.
-/// Exposed through [`dropped_notice_count`] so the metrics exposition and tests
-/// can observe drops without scraping logs.
+/// Process-wide count of non-terminal notices dropped from a full session queue.
 static DROPPED_NOTICE_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// The process-wide count of non-terminal notices dropped from a full session
-/// queue, for metrics exposition. See [`DROPPED_NOTICE_COUNT`].
+/// Returns the process-wide count of dropped non-terminal notices for metrics.
 pub(crate) fn dropped_notice_count() -> u64 {
     DROPPED_NOTICE_COUNT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// A `(tenant, session)` key for the per-session lifecycle map.
 type SessionRef = (TenantId, SessionId);
 
-/// What the coordinator knows about one session's load progress, as
-/// [`Lifecycle::load_state`] reports it.
-///
-/// The accumulated facts are never a live view: the slot sets record that a slot
-/// *ever* connected or *ever* reported its game loop, so a slot that arrived and
-/// then dropped still appears. That is what makes the answer useful for
-/// attributing a failed load — the caller wants "who never got here", not "who is
-/// here right now" (which is what the presence store answers).
-///
-/// The slot sets contain positive facts that merge by union. Reading a slot's
-/// absence as proof it never arrived requires a complete record and fresh answers
-/// from every serving relay. Connection observations are separate: only the latest
-/// accepted activation within a relay process and slot assignment is retained,
-/// and only observations matching the current assignment appear here. Their absence
-/// makes no claim about a connection's evidence.
+/// Accumulated load-progress ever-sets and current evidence returned by
+/// [`Lifecycle::load_state`]. Positive slot facts merge by union; reading
+/// absences as proof requires `created_here`, `attestable`, and fresh fenced
+/// relay snapshots.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionLoadState {
-    /// Admission then latest periodic observations, each group in slot order.
+    /// Current-assignment admission and latest periodic observations
+    /// (`historical: false`), followed by retained first/latest failure history
+    /// (`historical: true`, which may include previous home assignments).
     pub evidence: Vec<rally_point_proto::control::SlotEvidence>,
-    /// Whether `register_session` created this state: the session was set up
-    /// against *this* coordinator process, so the sets start at the session's
-    /// beginning rather than wherever a restarted process came up. Always `false`
-    /// for an answer built only from a retired session's kept facts.
+    /// `true` when registered (or ledger-restored) in this coordinator; `false`
+    /// for retired kept facts or post-amnesia lazy states.
     pub created_here: bool,
-    /// Whether an unbroken chain of relay memory still covers the session's whole
-    /// life, so a snapshot the serving relays produce today can still speak for
-    /// what happened at its beginning. Cleared permanently once a serving relay is
-    /// replaced or restarts its process, since whatever that process saw and had
-    /// not restated is then unrecoverable.
+    /// `true` while relay memory covering the session is unbroken (cleared
+    /// permanently on re-home or relay process restart).
     pub attestable: bool,
-    /// The relays currently assigned to serve the session; empty for a state no
-    /// registration ever gave a serving set, and for a retired session. Every one
-    /// of them must produce a snapshot for a completeness claim to stand, so an
-    /// empty set never supports one.
+    /// Relays currently serving the session (empty if unregistered or retired).
     pub serving_relays: Vec<RelayId>,
-    /// Relay wall-clock (unix epoch ms) of the session's start — the earliest
-    /// instant any relay reported for it. `None` when no relay has reported the
-    /// session started.
+    /// Relay wall-clock (Unix ms) for session start (first reported instant wins).
     pub started_at_ms: Option<u64>,
     /// Slots whose links ever activated, ascending.
     pub connected_slots: Vec<SlotId>,
-    /// Slots that ever reported their game loop running, ascending.
+    /// Slots that ever reported `GameStarted`, ascending.
     pub started_slots: Vec<SlotId>,
-    /// Slots whose home relay ever forwarded one of their turns, ascending.
+    /// Slots whose home relay ever forwarded a validated turn, ascending.
     pub forwarded_slots: Vec<SlotId>,
-    /// Slots whose home relay observed a pre-game lobby policy violation, ascending.
+    /// Slots whose home relay evicted them for a pre-game lobby violation, ascending.
     pub lobby_violation_slots: Vec<SlotId>,
 }
 

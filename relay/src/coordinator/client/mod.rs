@@ -1,42 +1,12 @@
-//! The relay's coordinator client: hold a control connection open and drive the
-//! Join source from the descriptors the coordinator pushes down it.
+//! Relay-side client for the persistent coordinator↔relay WebSocket control
+//! connection.
 //!
-//! This is the relay side of the persistent coordinator↔relay control connection.
-//! The relay dials the coordinator's control endpoint (a WebSocket), presents its
-//! bootstrap secret, and **enrolls** by sending its `Hello` (id + reachable
-//! address) as the first frame — registering itself over the same authenticated
-//! connection rather than a separate phone-home. It then receives the
-//! coordinator's pushes: the relay's current [`SessionDescriptor`](rally_point_proto::control::SessionDescriptor) set, sent on
-//! connect and again whenever it changes. Each set is fed to the [`MeshControl`]
-//! Join source, which turns it into targeted mesh `Join`/`Leave`.
-//!
-//! # Why a held connection, not polling
-//!
-//! The relay reaches *out* to the coordinator (one connection, dialed by the
-//! relay) rather than the coordinator reaching into a relay that churns under
-//! scale-to-zero and may sit behind a firewall. Holding the connection open means
-//! the coordinator pushes a change the instant it happens — no poll interval of
-//! staleness — and the connection itself is a liveness signal: when it drops, each
-//! side knows immediately. The relay also sends a periodic heartbeat up the
-//! connection so the coordinator can tell a live relay from one whose connection
-//! died silently (a half-open socket that never delivered a close). Heartbeats go
-//! up, descriptors come down. One connection, authenticated once.
-//!
-//! # Declarative sets, reconnect, and removals
-//!
-//! Each pushed message is the relay's **whole current set**, not a delta. The set
-//! is declarative — re-applying a descriptor already in effect is a no-op on the
-//! Join source — so a reconnect (the coordinator re-sends the full set first
-//! thing) converges rather than double-applies, and a dropped message is corrected
-//! by the next one. The one thing a full set must do that a delta would carry
-//! explicitly is detect *removals*: a session gone from the set is one to leave.
-//! That is what [`AppliedSessions`] tracks — the sessions delivered on the last
-//! set — and it is kept **across reconnects** so a session removed while the relay
-//! was disconnected is left when the next connection's full set arrives without it.
-//! It is a shared handle (not loop-local state) because the coordinated-drain
-//! shutdown path reads it too: a session the coordinator assigned whose clients
-//! have not dialed yet holds no local slot, so the applied set is the only signal
-//! that the relay is still spoken for (see [`drained_idle`]).
+//! Enrolls with bootstrap auth + cert proof-of-possession, sends periodic
+//! heartbeats (carrying presence, retained load state, and backbone RTTs),
+//! ships notices and presigned flight uploads, and applies descriptor pushes
+//! (connect-time full sets + steady-state deltas) into [`MeshControl`].
+//! [`AppliedSessions`] persists across reconnects to detect removals and feed
+//! coordinated-drain idle checks.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -74,129 +44,60 @@ pub use connect::{
 
 use writer::PendingFlight;
 
-/// How long to wait before redialing after the control connection drops. The
-/// control plane is not latency-critical and a running game does not depend on
-/// the connection, so a couple of seconds avoids hammering a coordinator that is
-/// restarting or briefly unreachable.
+/// Delay before redialing after an ordinary control-connection drop.
 pub const RECONNECT_DELAY: Duration = Duration::from_secs(2);
 
-/// How often the relay sends a heartbeat up its control connection, so the
-/// coordinator can tell a live relay from one whose connection died silently. Well
-/// under the coordinator's liveness deadline, so a single dropped beat or ordinary
-/// jitter never trips it. The send doubles as the relay's own dead-coordinator
-/// detector: a heartbeat on a half-open socket eventually errors, ending the
-/// connection so the relay redials.
+/// Interval between relay→coordinator liveness heartbeats (well under the
+/// coordinator's 30s liveness deadline).
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 
-/// How long to wait before redialing after the coordinator refused the connection
-/// over a protocol-version mismatch
-/// ([`CONTROL_CLOSE_PROTOCOL_MISMATCH`](rally_point_proto::version::CONTROL_CLOSE_PROTOCOL_MISMATCH)). Much longer than [`RECONNECT_DELAY`]:
-/// a mismatch is fixed by deploying a compatible build on one side, not by
-/// retrying, so hot-redialing every couple of seconds would only re-run the same
-/// refused handshake as log noise. Still finite — the deploy that fixes the skew
-/// needs no relay restart to take effect.
+/// Backoff after a config/protocol/auth refusal (`4001`, `4002`, `4003`, `4005`)
+/// so a deploy mismatch doesn't spin hot log noise.
 pub const VERSION_REFUSED_RECONNECT_DELAY: Duration = Duration::from_secs(60);
 
-/// How long the relay waits for a coordinator's
-/// [`FlightUploadGrant`](rally_point_proto::control::CoordinatorToRelay::FlightUploadGrant) (or
-/// [`FlightUploadRefused`](rally_point_proto::control::CoordinatorToRelay::FlightUploadRefused)) after sending a
-/// [`FlightUploadRequest`](rally_point_proto::control::RelayToCoordinator::FlightUploadRequest) before it gives up
-/// on that recording. Bounds the wait so a parked shipment can never wedge the flight
-/// pipe: flight data is observability, never backpressure. Also covers an *older*
-/// coordinator that decodes the request as an unknown frame and silently drops it — no
-/// grant will ever come, so the timeout drops the recording and unparks the slot.
+/// Deadline waiting for `FlightUploadGrant` / `FlightUploadRefused` after
+/// `FlightUploadRequest` before dropping the recording so observability never
+/// stalls the flight pipe.
 pub const FLIGHT_GRANT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// How many flight recordings the control connection ships at once. Each shipment
-/// runs its own request→grant→PUT→done cycle independently, so a mass session
-/// teardown (dozens of sessions closing together) drains the bounded shipment queue
-/// several times faster than shipping strictly one at a time — which is what keeps
-/// the queue from overflowing and shedding recordings under that burst. Kept small:
-/// flight data is observability, so a handful of concurrent uploads is enough to
-/// clear a teardown burst without turning a background pipe into a bandwidth spike.
+/// Concurrent presigned flight-recording uploads permitted per control connection.
 pub const MAX_INFLIGHT_FLIGHT_UPLOADS: usize = 4;
 
-/// How long a load-state answer waits for its fence probes' acknowledgements
-/// before snapshotting with whatever came back.
-///
-/// A probe is one small frame each way on a stream the client is already holding
-/// open, so a healthy client answers within a round-trip's worth of scheduling.
-/// This is sized for a client that is momentarily busy rather than one that is
-/// gone, and it must fit comfortably *inside* the coordinator's own attestation
-/// window: past that window the coordinator has stopped waiting, so a longer
-/// fence would only turn a would-be fenced answer into no answer at all.
+/// Max wait for client `LoadStateProbeAck` replies before snapshotting (kept
+/// inside the coordinator's 2.5s attestation deadline).
 pub const LOAD_STATE_FENCE_TIMEOUT: Duration = Duration::from_millis(1500);
 
-/// Depth of the read half → write half load-state ask channel.
-///
-/// Bounded, and deliberately: the coordinator fans a read out to every relay
-/// serving a session, and a relay whose writer is momentarily behind must not
-/// accumulate questions a caller has long stopped waiting for. A full channel
-/// drops the ask, which the coordinator reads as this relay not having attested
-/// — the same reading a slow or disconnected relay gets — rather than blocking
-/// the read half, which would stall descriptor application behind a load-state
-/// read.
+/// Bounded non-blocking reader→writer queue for `LoadStateRequest`s (overflow
+/// sheds asks rather than stalling descriptor application).
 const LOAD_STATE_ASK_CAPACITY: usize = 64;
 
-/// The sessions the last-applied descriptor set named — the subscriber's removal
-/// detector, shared as a handle so the drain path can read it.
-///
-/// `reconcile` replaces its contents on every pushed set (and it persists across
-/// reconnects, so a session removed while disconnected is left on the next full-set
-/// re-sync). The coordinated-drain sequence reads it through [`drained_idle`]: a
-/// session the coordinator assigned to this relay appears here the moment its
-/// descriptor push is applied — *before* any client dials — so an empty applied set
-/// at DrainAck time means the coordinator's post-mark truth names this relay in no
-/// session at all. The DrainAck contract guarantees the pre-ack descriptor push is
-/// processed (through `apply_message`/`reconcile`, updating this set) before
-/// the ack flips the drain-acked signal — both frames applied in arrival order by
-/// the single read-half frame processor, so the descriptor push lands before the
-/// ack — so the set is authoritative at exactly the moment the drain sequence
-/// consults it.
-///
-/// A plain (non-async) mutex: every critical section is a short, await-free set
-/// read or replace, following the same rule as the roster and mesh registries.
+/// Last-applied descriptor session set, shared with coordinated drain
+/// (`drained_idle`) and preserved across reconnects to detect removals.
 #[derive(Clone, Default)]
 pub struct AppliedSessions {
     inner: Arc<Mutex<HashSet<SessionKey>>>,
 }
 
 impl AppliedSessions {
-    /// Creates an empty applied set (a relay that has received no descriptor push).
+    /// Creates an empty applied set.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Whether the last-applied descriptor set named no session — the coordinator
-    /// currently assigns this relay nothing.
+    /// Returns `true` when the coordinator currently assigns no sessions to this relay.
     pub fn is_empty(&self) -> bool {
         self.inner.lock().is_empty()
     }
 
-    /// The applied set's current contents, for test assertions.
     #[cfg(test)]
     fn snapshot(&self) -> HashSet<SessionKey> {
         self.inner.lock().clone()
     }
 }
 
-/// The fleet's currently-enrolled mesh peers as the coordinator last pushed them:
-/// each relay id mapped to the SHA-256 fingerprint of the TLS leaf certificate it
-/// enrolled with. The mesh acceptor pins a dialing peer's TLS client certificate
-/// against this map, so only a relay the coordinator has enrolled — presenting the
-/// exact certificate it enrolled with — is admitted as a mesh peer, with no
-/// certificate authority and no out-of-band distribution.
-///
-/// The coordinator sends the whole set on every control-connection start and again
-/// whenever fleet membership changes; the relay replaces its stored map wholesale
-/// on each push (declarative current state, like the descriptor set). The map is
-/// empty until the first push lands — a coordinator that never sends the set (one
-/// predating it) leaves it empty, and the accept-path pin treats an empty map as
-/// "pin nothing".
-///
-/// `watch`-backed so the map is observable: the writer is held by the coordinator
-/// client, and [`reader`](Self::reader) hands out cheap, cloneable read handles for
-/// the mesh acceptor to consult.
+/// `watch`-backed map of enrolled fleet mesh peers (`relay_id -> cert SHA-256`),
+/// replaced declaratively on `CoordinatorToRelay::MeshPeers` and read by the
+/// mesh acceptor via [`reader`](Self::reader).
 #[derive(Clone)]
 pub struct FleetMeshPeers {
     peers: Arc<watch::Sender<HashMap<RelayId, [u8; 32]>>>,

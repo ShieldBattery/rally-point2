@@ -6,13 +6,13 @@ and the multi-tenant coordinator. It replaces the Node.js `rally-point`.
 
 ## Where the design lives
 
-[`docs/architecture.md`](docs/architecture.md) is the design reference: how and *why*
-the data plane, mesh, and control plane are shaped the way they are, ending in a
+[`docs/architecture.md`](docs/architecture.md) is the architecture overview and index to the
+subsystem specs in `docs/architecture/` (`data-plane.md`, `mesh-and-failover.md`,
+`consensus.md`, `control-plane.md`, `observability.md`), ending in a
 **"Settled decisions (do not re-chase)"** section that records closed choices with
 their reasoning. Consult it before proposing a design change or "fixing" behavior
 that looks wrong — many deliberate choices here read as bugs to a standard-protocol
-eye. (An older build plan with numbered decisions `D1`–`D11` has been retired into
-this doc; treat any surviving reference to it as historical.)
+eye.
 
 The SC:R game hooks, UI, and app server live in `../shieldbattery/` — the game-side
 integration of these crates is `../shieldbattery/game/src/netcode_v2/`.

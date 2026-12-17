@@ -187,10 +187,9 @@ impl SlotState {
         self.rtt_window.max()
     }
 
-    /// The effective RTT: `rtt + mesh_rtt`. This is the full one-way path from
-    /// the client to the authority relay (client -> home-relay + mesh-hop for
-    /// remote slots). The path and loss formulas use this so cross-relay paths
-    /// are sized correctly.
+    /// Effective RTT (`rtt + mesh_rtt_us`): client QUIC RTT plus the full
+    /// measured relay-pair mesh RTT (`0` for local slots; `pairwise_path`
+    /// divides by 2 to obtain the one-way path).
     pub(in crate::consensus) fn eff_rtt(&self) -> u32 {
         self.rtt().saturating_add(self.mesh_rtt_us)
     }

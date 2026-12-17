@@ -38,10 +38,9 @@ pub(super) const RECONNECT_BACKOFF_CAP: Duration = Duration::from_secs(5);
 /// recoverable drop reconnects before the slot could be decided departed.
 pub(super) const RECONNECT_DIAL_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Ceiling on turns buffered while the link is down. Under lockstep the game stalls
-/// within a couple turns of losing the link — it can't advance without its peers'
-/// turns — so this is a safety bound, not a tuned depth; past it the oldest buffered
-/// turn is dropped (with a warning) rather than let the buffer grow without bound.
+/// Ceiling on turns buffered while the link is down. Exceeding this terminates
+/// the driver with [`DriverError::OutageBufferExhausted`] rather than dropping
+/// turns and silently desyncing lockstep.
 pub(super) const OUTAGE_OUTBOUND_BUFFER_CAP: usize = 256;
 
 /// How long a run of failed same-relay re-dials must persist before the driver

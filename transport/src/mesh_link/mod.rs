@@ -1,38 +1,17 @@
 //! One mesh link: a shared QUIC connection carrying every game two relays
-//! jointly serve, with per-session transport state.
+//! jointly serve, with independent per-session transport state.
 //!
-//! A [`MeshLink`] owns one `noq::Connection` and a registry of per-session
-//! transport state — one entry per game active on that relay-pair. Every datagram on the
-//! connection is a [`MeshPacket`]: a
-//! session id (plus an optional tenant) and the per-link [`Packet`] for that
-//! session. The link demultiplexes by [`MeshSessionKey`] — the session id
-//! alone when a datagram carries no tenant, or the full `(session, tenant)`
-//! pair when it does, so two sessions that happen to share a numeric id under
-//! different tenants get independent transport state instead of colliding.
-//! Each key's own [`AckManager`] and `Dedup` instance only ever sees its own
-//! session's packets, so the origin `(slot, seq)` identity is unambiguous
-//! within an instance — neither the session nor the tenant ever enters the
-//! dedup/ack/retirement key itself.
-//!
-//! This is the faithful reading of "one QUIC connection per relay-pair"
-//! (architecture.md §"The mesh"): a relay-pair shares one connection, so the
-//! two endpoints run one congestion controller over the whole backbone path
-//! rather than N competing ones. The per-link transport — `AckManager`,
-//! `Dedup`, the beacon codec — is reused unchanged per session; only the
-//! demux layer and the session wrap on the wire are new.
-//!
-//! The client edge keeps [`Link`](crate::Link) 1:1 (one game per connection by
-//! nature); the mesh uses [`MeshLink`]. Both drive the same per-link
-//! components; they differ in how many sessions share the connection.
+//! Each relay pair shares one `noq::Connection` so they run a single congestion
+//! controller over the backbone path rather than N competing ones. Datagrams
+//! carry a [`MeshPacket`] (session ID, optional tenant, and [`Packet`]),
+//! demultiplexed by [`MeshSessionKey`] into independent per-session
+//! [`AckManager`] and `Dedup` instances.
 //!
 //! # Concurrency
 //!
-//! One connection means one `read_datagram` owner. [`MeshLink::recv`] reads one
-//! datagram and returns the session it belonged to plus its delivery; a single
-//! driver task calls it in a loop and dispatches to the per-session state. The
-//! per-session state is owned by that one task (or one task per session that
-//! receives over a channel the demux reader forwards to) — never shared across
-//! tasks that race on `read_datagram`.
+//! One connection means one `read_datagram` owner: a single driver task calls
+//! [`MeshLink::recv`] in a loop and dispatches per-session deliveries rather
+//! than racing across tasks.
 //!
 //! [`Packet`]: rally_point_proto::messages::Packet
 

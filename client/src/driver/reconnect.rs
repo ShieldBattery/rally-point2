@@ -29,125 +29,67 @@ use super::state::{
     REHOME_PROVIDER_DEADLINE,
 };
 
-/// The embedder's answer to "where should this session re-home?" — the outcome a
-/// [`RehomeProvider`] returns when the driver escalates a dead home relay to
-/// coordinator-mediated failover.
-///
-/// The embedder does the coordinator round-trip and the cert pinning; the driver
-/// never touches certs. A [`NewTarget`](Self::NewTarget) hands back a fresh
-/// [`ClientEndpoint`] whose trust roots pin the *new* relay's cert — the driver
-/// just dials it with the same identity and resume cursors.
+/// Outcome returned by [`RehomeProvider::rehome`] when escalating a dead home
+/// relay. The embedder performs the coordinator round-trip and pins the
+/// replacement relay's cert; the driver never touches certs.
 pub enum RehomeOutcome {
-    /// Move the session to a new relay: dial `endpoint` at `relay_addr`, then each of
-    /// `fallback_addrs` in order until one connects (TLS `server_name`), with the same
-    /// identity and resume cursors. The embedder built `endpoint` with the replacement
-    /// relay's pinned cert.
+    /// Dial `endpoint` at `relay_addr`, then `fallback_addrs` in order, using
+    /// the same identity and resume cursors.
     NewTarget {
-        /// The replacement relay's id. The driver adopts this as its current relay
-        /// id only on a *successful* replacement dial, so the id it next passes to
-        /// [`RehomeProvider::rehome`] always names the relay the driver is actually
-        /// homed on — never a relay it merely tried and failed to reach.
+        /// Replacement relay ID (adopted by the driver only on a successful dial).
         relay_id: u64,
-        /// The endpoint to dial the replacement relay from — its trust roots pin the
-        /// new relay's cert.
+        /// Endpoint whose trust roots pin the replacement relay's cert.
         endpoint: ClientEndpoint,
-        /// The replacement relay's most-preferred address.
+        /// Primary replacement address.
         relay_addr: SocketAddr,
-        /// The replacement relay's other addresses (typically its other IP family),
-        /// dialed in order when `relay_addr` does not connect. Whichever address
-        /// connects becomes the one later same-relay re-dials start from.
+        /// Secondary addresses (e.g., other IP family) tried in order on failure.
         fallback_addrs: Vec<SocketAddr>,
-        /// The replacement relay's TLS server name.
+        /// TLS server name for the replacement relay.
         server_name: String,
     },
-    /// The coordinator says the named relay is in fact still live: keep dialing it,
-    /// resuming the same-relay backoff (the escalation window resets).
+    /// Coordinator confirmed the home relay is still live; resume same-relay backoff.
     Stay,
-    /// No live relay can take the session over yet (or the session is unknown to the
-    /// coordinator). Keep the same-relay backoff and let the driver re-ask on the
-    /// `ESCALATE_RETRY` cadence.
+    /// No replacement available yet (or unknown session); keep retrying and re-ask
+    /// on `ESCALATE_RETRY`.
     Unavailable,
-    /// This client's departure from the game is already on record — a survivor's
-    /// drop was honored while it was unreachable — so no relay will take the slot
-    /// back. Ends the reconnect loop as [`DriverError::SlotDeparted`], the same as the
-    /// relay's own refusal would, for a client that can't reach the relay to hear it.
+    /// This slot's departure is already decided; exits as [`DriverError::SlotDeparted`].
     Departed,
 }
 
-/// A boxed future a [`RehomeProvider::rehome`] returns — the manual async-trait
-/// shape, so the crate needs no proc-macro dependency and the DLL implements the
-/// trait with a plain `Box::pin(async move { … })`.
+/// Boxed future returned by [`RehomeProvider::rehome`] (avoids an async-trait proc-macro dep).
 pub type RehomeFuture<'a> = Pin<Box<dyn Future<Output = RehomeOutcome> + Send + 'a>>;
 
-/// An embedder-supplied hook the driver calls when its home relay looks dead and
-/// reconnection should escalate to coordinator-mediated failover.
-///
-/// The driver calls [`rehome`](Self::rehome) only once the game has started (it
-/// tracks the relay's `SessionStart` directive itself) and only after same-relay
-/// re-dials have failed long enough — immediately on a cert/pin rejection (a
-/// restarted relay serving a fresh cert), otherwise after `ESCALATE_AFTER`. The
-/// implementation is where the embedder enforces "only once the game has started"
-/// as well, does the coordinator `POST /session/rehome` round-trip, and — for a
-/// [`RehomeOutcome::NewTarget`] — builds the fresh [`ClientEndpoint`] pinning the
-/// replacement relay's cert. The driver never constructs certs.
+/// Embedder hook invoked when a started session's home relay stays unreachable
+/// (immediately on TLS cert/pin rejection, otherwise after `ESCALATE_AFTER`).
 pub trait RehomeProvider: Send + Sync {
-    /// Resolves where the session should re-home, given the id of the relay the
-    /// driver believes is dead. The **driver owns** this id — it is the relay the
-    /// driver is currently homed on, seeded from [`Reconnect::relay_id`] and advanced
-    /// only on a successful re-home dial — so the embedder names it to the
-    /// coordinator verbatim rather than guessing its own current relay. Called at
-    /// most on the escalation cadence, never on the hot path.
+    /// Resolves failover for `dead_relay_id` (tracked by the driver and advanced
+    /// only on a successful re-home dial).
     fn rehome(&self, dead_relay_id: u64) -> RehomeFuture<'_>;
 }
 
-/// What a [`LinkDriver`](super::LinkDriver) needs to re-dial its home relay itself, so
-/// [`run_reconnecting`](super::LinkDriver::run_reconnecting) can resume a dropped session
-/// without tearing the game seam down.
+/// Configuration needed by [`LinkDriver::run_reconnecting`](super::LinkDriver::run_reconnecting)
+/// to resume a dropped session without tearing down the game seam.
 pub struct Reconnect {
-    /// The endpoint to re-dial from — the one that made the initial connection, its
-    /// UDP socket held open for the session's life. If it is also dialing other
-    /// slots, clone the caller's via [`ClientEndpoint::from_endpoint`].
+    /// Endpoint to re-dial from (clone via [`ClientEndpoint::from_endpoint`] if shared).
     pub endpoint: ClientEndpoint,
-    /// The home relay's address to re-dial first — the one the initial connection
-    /// was made over.
+    /// Primary home-relay address to try first.
     pub relay_addr: SocketAddr,
-    /// The home relay's other addresses (typically its other IP family). Each
-    /// failed re-dial moves on to the next address, wrapping back to `relay_addr`,
-    /// so a client whose path to one address dies mid-game — its IPv6 connectivity
-    /// dropping while IPv4 keeps working, say — resumes over another instead of
-    /// re-dialing the dead one until its drop is decided. Empty re-dials
-    /// `relay_addr` alone.
+    /// Alternate home-relay addresses (e.g., other IP family) rotated on failed re-dials.
     pub fallback_addrs: Vec<SocketAddr>,
-    /// The relay's TLS server name, checked against its certificate.
+    /// Relay TLS server name.
     pub server_name: String,
-    /// The home relay's id — seeds the reconnect target's current relay id. The
-    /// driver owns this id from here on, passing it to [`RehomeProvider::rehome`] as
-    /// the dead relay and advancing it only on a successful re-home dial, so the
-    /// provider never has to guess which relay the driver is homed on.
+    /// Initial home relay ID (owned and updated by the driver on successful re-homes).
     pub relay_id: u64,
-    /// The credentials to re-authorize with. Its token names this client's slot (the
-    /// subject of the self-connectivity signal) and bounds how long reconnection is
-    /// attempted — an expired token ends the loop.
+    /// Re-authorization credentials; an expired token terminates reconnection.
     pub identity: Identity,
-    /// The coordinator-mediated failover hook. `None` disables re-home escalation:
-    /// the driver only ever retries the *same* relay (the pre-failover behavior).
-    /// `Some` enables escalation to a replacement relay when the home relay stays
-    /// unreachable (see [`RehomeProvider`]).
+    /// Optional failover hook; `None` retries the same relay only.
     pub rehome: Option<Arc<dyn RehomeProvider>>,
-    /// How long same-relay re-dials must keep failing before the driver escalates to
-    /// the re-home provider. `None` uses `ESCALATE_AFTER`; set it only to tune the
-    /// escalation aggressiveness (or shorten it in a test). A cert/pin rejection
-    /// escalates immediately regardless.
+    /// Override for `ESCALATE_AFTER` (cert rejections always escalate immediately).
     pub escalate_after: Option<Duration>,
-    /// How often the driver re-escalates while the provider answers `Unavailable` or
-    /// a re-home dial keeps failing. `None` uses `ESCALATE_RETRY`.
+    /// Override for `ESCALATE_RETRY`.
     pub escalate_retry: Option<Duration>,
-    /// Whether each re-dial after a failed one goes out from a freshly bound local UDP
-    /// port (see [`ClientEndpoint::rebind_fresh_port`]). The first re-dial after a drop
-    /// reuses the port the session ran on; one that fails leaves that port suspect, as
-    /// a NAT mapping gone bad under it fails every dial made through it. Turn this off
-    /// only when the port is pinned for tooling that filters traffic by port, which a
-    /// fresh port would slip out of.
+    /// Rebind to a fresh ephemeral UDP port after a failed re-dial (escapes stale
+    /// NAT mappings; disable only if external tooling filters by fixed local port).
     pub fresh_port_redials: bool,
 }
 

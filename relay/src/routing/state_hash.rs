@@ -54,16 +54,14 @@ impl DesyncEvictor for MeshEvictor {
     }
 }
 
-/// Every `interval`, judges each rollback session's steps whose report deadlines have passed and
-/// publishes the verdicts, then evicts every slot a verdict named since the last tick. One task
-/// per relay, spawned by the binary; never returns.
+/// Periodically judges overdue rollback state-hash steps and evicts slots named
+/// by verdicts. Spawned once per relay; never returns.
 ///
-/// A rollback client runs no native sync, so its game never notices on its own that it diverged
-/// from everyone else's; the relay's verdict is the only thing that can take the player out. A
-/// verdict that names someone (the minority when the rest agree, or a slot that kept playing
-/// without its report) ends that slot's game as a disconnect: its home closes the link and
-/// refuses it every later dial, then finalizes the drop, and the survivors apply a leave at an
-/// exact turn count and play on. A verdict with no majority names nobody and evicts nobody.
+/// Rollback clients run no native sync, so the relay's verdict is what removes
+/// diverged players: a majority verdict evicts the minority (or missing
+/// reporters) so survivors apply a counted leave and continue; a no-majority
+/// verdict names nobody at fault but evicts every required player, since their
+/// simulations cannot be reconciled.
 pub async fn run_state_hash_watch(
     makers: Arc<DecisionMakers>,
     evictor: impl DesyncEvictor,

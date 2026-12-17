@@ -151,25 +151,17 @@ pub(super) fn defer_flush_after_send(
 ///
 /// # Idle teardown
 ///
-/// `idle_timeout` is how long the driver keeps the link up after its last
-/// session leaves, *once the link has served at least one session*. The timer
-/// is armed only on the transition from "has sessions" to "no sessions" — a
-/// never-joined link stays parked indefinitely, ready for the coordinator's
-/// future `Join` source (the binary holds its command sender for exactly
-/// this). Re-`Join`ing before the timer fires cancels it. Production passes
-/// [`IDLE_TIMEOUT`](super::IDLE_TIMEOUT); tests pass a shorter real duration. This is distinct from
-/// QUIC's own idle timeout (see [`IDLE_TIMEOUT`](super::IDLE_TIMEOUT)).
+/// `idle_timeout` is how long the link stays up after its last session leaves
+/// (armed only once it has served at least one session; a never-joined link
+/// stays parked). Re-`Join`ing cancels the timer. Distinct from QUIC's idle
+/// timeout (dead connections).
 ///
 /// # Tenant scoping
 ///
-/// The wire carries a bare `session: u64` with no tenant (see `MeshPacket`).
-/// Session ids are unique only *within* a tenant, so the driver keys its
-/// per-session state by `SessionKey` (tenant + session) — never the bare id —
-/// and a `SessionId -> JoinedSession` map demultiplexes a received datagram to
-/// the right session. The collision guard runs on every `Join`, so two tenants
-/// sharing a session id can never be silently cross-wired — the second is
-/// logged and dropped, never overwrites the first. This is fail-closed, not
-/// fail-open.
+/// While datagrams (`MeshPacket`) carry an optional tenant tag, `MeshControlFrame`
+/// and `MeshPresence` carry a bare `session: u64`. Each `Join` checks for a
+/// cross-tenant numeric `SessionId` collision on this link and refuses the
+/// second tenant fail-closed rather than cross-wiring sessions.
 pub async fn run_mesh_link(
     link: rally_point_transport::MeshLink,
     link_io: MeshLinkIo,

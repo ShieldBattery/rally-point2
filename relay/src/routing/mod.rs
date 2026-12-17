@@ -1,54 +1,15 @@
-//! Per-session turn routing: take a validated turn from one slot and deliver it
-//! to that session's other slots.
+//! Per-session turn routing: validates inbound client turns and fans them out
+//! immediately to peer slots (local and mesh) without reordering.
 //!
-//! Each authorized connection becomes a [`Link`](rally_point_transport::Link) owned by one task. That task is
-//! the single owner of its link's send and receive state, so it multiplexes three
-//! things over `tokio::select!`: receiving turns from its own client, sending turns
-//! that other slots produced, and — when it owes the client acks but has no turn to
-//! send back — flushing an ack-only packet. Cross-slot delivery is therefore not a
-//! shared lock on anyone's link but a message to its task — every slot has an
-//! inbound channel of payloads waiting to go to its client, and fan-out just pushes
-//! onto the channels of the *other* slots.
+//! Each authorized client connection runs in a single task owning its
+//! [`Link`](rally_point_transport::Link) via `tokio::select!`. Fan-out pushes
+//! payloads into peer tasks' bounded forward queues rather than locking peer
+//! links. Origin `(slot, seq)` identity is preserved verbatim across all hops;
+//! each link stamps its own packet `seq` solely as an ack handle, and clients
+//! restore per-slot order above the transport.
 //!
-//! The relay carries its acks for a client on the packets it sends back, which are
-//! normally the other slots' forwarded turns. A client with no return traffic — a
-//! lone slot, a quiet session, a one-way sender — would otherwise never see an ack
-//! and re-send its turns forever, so a maintenance flush sends an ack-only packet
-//! whenever a forwarded turn is still unacked or acks are owed. That same packet
-//! re-carries unacked turns oldest-first, which retransmits a forwarded turn whose
-//! fresh packets were too full to re-carry it (a near-MTU stream). Its timer is reset
-//! by any forwarded turn that does re-carry redundancy, so a normal two-way game
-//! never triggers an extra packet; it fires only when the forward stream stops
-//! covering the unacked turns or goes idle, and stays silent when nothing is unacked.
-//!
-//! On a received turn the owning task runs it through [`validate_turn`](crate::validation::validate_turn): the slot
-//! is rebound to the one the client is authorized for (never the slot on the
-//! wire), commands are bounds-checked, and the controls a live turn may not carry
-//! are stripped. A turn that fails validation is a misbehaving or hostile client,
-//! so its connection is closed. The fanned-out payload keeps its source slot — a
-//! client needs to know whose commands these are — and is handed to each peer's
-//! link. The payload's `(slot, seq)` origin identity — assigned once by the
-//! sending client — is preserved verbatim across this seam and every later hop;
-//! no relay restamps it. Each peer link stamps its own *packet* seq (a separate,
-//! per-link ack handle naming the datagram, not the turn); the payload `seq` it
-//! forwards is the sender's, untouched.
-//!
-//! Forwarding is immediate, never reordered here: a turn is fanned out the moment
-//! it validates, because a peer must have a turn in hand *before* it simulates that
-//! turn — buffering turns to wait for an earlier one and forward them in order would
-//! add exactly the latency the relay exists to avoid. The *packet* seq a peer link
-//! stamps is only an ack handle (it names the datagram, not the turn); the payload's
-//! origin `seq` is a separate identity, preserved untouched. Putting each slot's
-//! turns back in order before the game runs them is the client's job. Loss is
-//! covered without an explicit resend delay: each outbound packet leads with the new
-//! turn and fills the rest of its budget with still-unacked ones, so a turn dropped
-//! on one packet rides a later one.
-//!
-//! Each routing group's roster is scoped by tenant *and* session: session ids are
-//! only unique within a tenant, so two tenants can be assigned the same number and
-//! must never share a game. A connection is added before its client is told it's
-//! authorized and removed when its task ends, so fan-out always sees exactly the
-//! slots currently able to receive.
+//! Sessions are keyed by `(TenantId, SessionId)`. A slot is registered before
+//! sending `HANDSHAKE_OK` and deregistered when its link task exits.
 
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -114,141 +75,49 @@ pub(crate) use fan_out::{
 pub(crate) use lifecycle::{abandon_refused_admission, deliver_session_start, reap_provisional};
 pub(crate) use state_hash::{end_desynced_slot_link, record_desync_eviction};
 
-/// How many outbound payloads may queue for one slot before fan-out to it applies
-/// backpressure. Turns are small and drained promptly; a slot this far behind is
-/// effectively a dead client. A real capacity/backpressure model is future work,
-/// so this is deliberately generous rather than tuned. Shared by the client-edge
-/// slot link and the mesh-link task (same turn-magnitude, same drain cadence).
+/// Per-slot outbound forward queue payload cap (shared with mesh link tasks).
 pub const FORWARD_CAPACITY: usize = 1024;
 
-/// The aggregate resident-byte ceiling on one slot's forward queue, a second
-/// bound sitting alongside the payload-*count* bound [`FORWARD_CAPACITY`].
-///
-/// The count bound alone lets a queue hold [`FORWARD_CAPACITY`] payloads of *any*
-/// size up to the per-turn oversize cap ([`MAX_OVERSIZE_TURN_COMMANDS_LEN`]), so a
-/// client spraying max-size oversize turns could pin
-/// `MAX_OVERSIZE_TURN_COMMANDS_LEN * FORWARD_CAPACITY` (~8 MiB) of buffered turns
-/// in one slot's queue, replicated across every receiving slot — memory no single
-/// rejectable turn accounts for. This bounds the aggregate: whichever bound a slot
-/// crosses first — too many payloads or too many resident bytes — isolates it, via
-/// the same lagging-peer signal a count-full queue already uses (see [`fan_out`]).
-///
-/// Set to a quarter of that worst case (~2 MiB). A queue of normal turns never
-/// approaches it: a legitimate turn is a few hundred command bytes, so a full
-/// count-bounded queue of them is only a few hundred KiB, and the count bound is
-/// what governs that honest-but-lagging case. A queue of max-oversize turns, by
-/// contrast, trips this at a quarter of the count bound (256 turns), capping the
-/// memory an oversize-spraying client can pin at ~2 MiB rather than ~8 MiB. The
-/// byte bound thus never fires on honest traffic; it only caps the
-/// oversize-amplification residual the count bound leaves open.
+/// Aggregate resident-byte cap on one slot's forward queue (~2 MiB). Prevents a
+/// client spraying max-size oversize turns from pinning 8 MiB per peer queue;
+/// crossing either count or byte cap isolates the lagging slot.
 const FORWARD_BYTE_BUDGET: usize = MAX_OVERSIZE_TURN_COMMANDS_LEN * FORWARD_CAPACITY / 4;
 
-/// Depth of a slot's leave-push channel. Leaves are rare (at most one per other
-/// player, and only on a departure), so a small buffer is ample.
 const LEAVE_PUSH_CAPACITY: usize = 16;
-
-/// Depth of a slot's lead-report push channel. A report goes out twice a second, and each one
-/// restates the whole window, so a backlog would only ever hold stale reports: a few slots are
-/// ample, and a full queue just drops one.
 const LEAD_PUSH_CAPACITY: usize = 4;
 
-/// One relay-authored member-connectivity level change: subject slot, level,
-/// and the physical connection generation the level describes.
+/// Relay-authored connectivity level change: `(subject_slot, connected, epoch)`.
 type ConnectivityChange = (SlotId, bool, Option<u64>);
 
-/// How often a link flushes a maintenance packet when the forward stream is not
-/// already re-carrying unacked turns.
-///
-/// The timer is reset whenever a forwarded turn re-carries unacked turns as
-/// redundancy, where recovery rides the forward stream. On a client link it is
-/// also reset by a forward that carried the link's whole unacked window — the
-/// healthy steady state, where the client confirms each turn before the next is
-/// forwarded and only the fresh turn is ever outstanding — so there the flush
-/// never fires while turns flow and costs no extra packets. It is *not* reset by
-/// a forward that re-carried nothing while an older turn stays unacked (a
-/// near-MTU turn that left no room for the copy, or a copy not yet due for a
-/// re-carry) or by an idle stretch; in those cases it fires and sends an
-/// ack-only packet that re-carries unacked turns oldest-first and folds in owed
-/// acks, so a client with no turns coming back (a lone slot, a quiet session, a
-/// stalled peer) still retires what it sent. It stays silent when nothing is
-/// unacked and no acks are owed. Set to a few turns at the 24-per-second turn
-/// rate: clear of ordinary jitter, while keeping retransmit latency and a
-/// one-way sender's backlog low.
+/// Maintenance flush cadence (150 ms) when outbound traffic isn't covering
+/// unacked turns or acks are owed. On client links, reset by any forward that
+/// re-carried redundancy or left `in_flight <= 1` (healthy steady state).
 pub(crate) const FLUSH_INTERVAL: Duration = Duration::from_millis(150);
 
-/// How often a slot's serve loop resamples its QUIC link conditions while the
-/// session has not yet started. Lobby traffic rides the reliable control stream,
-/// not datagrams, so the receive-driven sampler above never fires pre-start —
-/// this tick keeps each slot's link stats current through the pre-start window so
-/// the authority sizes the initial buffer depth from live conditions, not just
-/// the handshake's first RTT. It stops the moment the session starts; the
-/// receive-driven sampler covers the game from there.
+/// Pre-start QUIC condition sampling cadence (500 ms) so the authority sizes
+/// initial buffer depth from live RTTs while lobby traffic rides the control
+/// stream. Stops once the session starts.
 const PRE_START_SAMPLE_INTERVAL: Duration = Duration::from_millis(500);
 
-/// How often a slot's serve loop looks for its session's `turns_complete` count
-/// while it has none: a link set up before its session had a decision-maker
-/// (admitted ahead of the descriptor) has nothing to stamp until one exists.
-/// This bounds how long after the decision-maker appears the link's packets
-/// start carrying the stamp. It runs on its own timer, independent of the
-/// maintenance flush, because a healthy turn stream keeps that flush resting
-/// indefinitely; it stops for good once the count is found.
+/// Poll interval (150 ms) for a slot admitted before its decision-maker existed
+/// to attach the session's `turns_complete` counter; disarms once found.
 const TURNS_COMPLETE_LOOKUP_INTERVAL: Duration = Duration::from_millis(150);
 
-/// The hard ceiling on payloads forwarded to a client but not yet known-delivered.
-/// Mirrors the client's cap: under reverse-path loss (the client received the
-/// turns but the acks riding the datagrams were lost), the beacon side-channel
-/// force-advances the window via [`Link::retire_through`](rally_point_transport::Link::retire_through) and keeps it bounded.
-/// Under forward-path sustained loss — the client genuinely receives slower than
-/// the relay forwards — the beacon can retire only what the client *got*, so the
-/// window still grows. When it crosses this cap the relay isolates the slot (the
-/// same action it takes for a stuck forward queue) rather than let seqs race ahead
-/// until the client's receive window rejects them. Sat below the client's receive
-/// window (4096) so it trips before a hard reject.
+/// Hard cap on unacked payloads forwarded to a client (below the 4096 receive
+/// window). Crossing it after ack-beacon retirement indicates sustained
+/// forward-path loss and isolates the slot.
 pub const UNACKED_WINDOW_CAP: usize = 1024;
 
-/// A sane ceiling on a client-supplied resume-cursor anchor -- the same-relay
-/// resume dial's own-slot cursor read off `resume_cursors` before it ever
-/// reaches [`Link::anchor_receive_window`](rally_point_transport::Link::anchor_receive_window). The handshake's own
-/// `MAX_RESUME_CURSORS` bounds how many entries a client may present
-/// (`proto::handshake`, the failover-hardening gate); this bounds what one
-/// entry's *value* may be, which that gate does not touch at all.
-///
-/// An anchor is the oldest seq the client claims it will re-send, feeding
-/// straight into the dedup prefix fold (`Dedup::accept`/`anchor`). A hostile
-/// or corrupted anchor near `u64::MAX`, paired with a payload at a seq near
-/// it, drives that fold's arithmetic to its own ceiling -- the transport
-/// layer now saturates rather than panics/wraps there (defense in depth),
-/// but the real gate belongs here, at the one place an unvalidated client
-/// value is about to become authoritative window state: reject it outright
-/// before it can ever reach the fold.
-///
-/// A real client's anchor is its retention ring's front or its oldest
-/// unacked seq — at the turn rate (tens per second) even a session running
-/// for a full day is nowhere near this. Sized with enormous headroom (a
-/// billion turns is ~1.3 continuous years at 24/sec) so no legitimate resume
-/// is ever caught by it.
+/// Sanity cap on a client's own-slot resume anchor (~1.3 years at 24 turns/s).
+/// Rejects hostile/corrupt values near `u64::MAX` before they reach `Dedup`.
 const MAX_SANE_RESUME_ANCHOR: u64 = 1_000_000_000;
 
-/// How far past this relay's own forwarded prefix a presented resume anchor may
-/// sit before it is logged as a probable lie (see the anchor handling in
-/// [`run_slot_link`]). Sized to the transport's per-slot receive window: after
-/// a re-home, the fresh relay's mesh-forwarded view of the slot can lag the old
-/// home's acks by in-transit gaps, which that window bounds — an honest anchor
-/// never runs further ahead of any relay's forwarded truth than that.
+/// Margin above this relay's forwarded prefix before a presented resume anchor
+/// triggers a warning (sized to the 4096 transport receive window).
 const RESUME_ANCHOR_LIE_MARGIN: u64 = 4096;
 
-// The native SC:R `pending_leave_reason` value for a *dropped* player (shows
-// "player was dropped") lives in `consensus`, which also classifies a departure
-// notice from it — one source of truth for the dropped-vs-left boundary. A
-// client's link ending (quit, network death, or isolation for lagging) surfaces
-// as a drop; a clean quit sends a leave-intent first, decided under
-// `LEAVE_REASON_LEFT` so survivors see "player left".
-
-/// Why a slot's shutdown signal was fired. The signaler stores it on the roster
-/// entry before waking the slot's link task, which reads it to pick the log line
-/// and QUIC close code that describe the cause. Anything unrecognized reads as
-/// [`Unspecified`](Self::Unspecified), so a torn or absent value degrades to the
-/// generic close rather than a wrong one.
+/// Why a slot's shutdown signal was fired. Stored before waking the link task
+/// so it picks the matching log line and QUIC close code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 enum SlotCloseReason {
@@ -303,42 +172,15 @@ impl SlotCloseReason {
     }
 }
 
-/// The largest oversize turn a client may send, counted in command bytes.
-///
-/// A turn too big for a datagram rides the reliable control stream
-/// ([`ControlInbound::OversizeTurn`](rally_point_transport::control::ControlInbound::OversizeTurn)) and is then fanned out to the other slots'
-/// forward queues. Those queues are bounded by payload *count* ([`FORWARD_CAPACITY`]),
-/// not by bytes, and the control-stream framing only caps a single frame at 64 KiB
-/// ([`MAX_CONTROL_FRAME_LEN`](rally_point_proto::control_stream::MAX_CONTROL_FRAME_LEN)).
-/// A datagram-sized turn buffered in one of those queues costs on the order of the
-/// path MTU (~1 KiB); an oversize one can cost up to that 64 KiB frame cap. So a
-/// malicious client spraying maximum-size oversize turns occupies far more buffered
-/// memory per queued turn than a normal player -- and it does so across *every*
-/// receiving slot's queue at once.
-///
-/// A legitimate SC:R turn is at most a few hundred bytes of commands (well under a
-/// datagram); the divert path exists only for the rare turn that just clears the
-/// datagram budget. Capping accepted oversize turns here -- comfortably above any
-/// real turn and the e2e divert fixtures (~4-5 KiB), far below the 64 KiB framing
-/// cap -- bounds that per-turn amplification at the source. An over-cap turn is not
-/// one any real client produces, so it is rejected exactly like a malformed turn:
-/// the link is closed, which routes the offender through the normal departure/leave
-/// machinery so survivors get a synced leave and play on. (Silently *dropping* the
-/// turn instead would leave a permanent gap in the slot's seq stream and stall every
-/// peer in lockstep forever -- hurting honest players, not just the offender.) Peer
-/// relays are trusted infrastructure and clamp at their own client ingress, so the
-/// mesh-side divert needs no separate check.
+/// Max command bytes accepted in an oversize turn on the control stream.
+/// Far above legitimate turns (~hundreds of bytes) and below the 64 KiB frame
+/// cap; over-cap turns close the link as malformed rather than dropping and
+/// creating a permanent lockstep gap.
 const MAX_OVERSIZE_TURN_COMMANDS_LEN: usize = 8192;
 
-/// What the roster holds for one connected slot: the channel that reaches its link
-/// task, and a signal the relay fires to make that task close its connection and
-/// leave. Removing the slot from the roster is *not* how a link is stopped — that
-/// would free the slot while the old task is still alive and could let a
-/// replacement register a second sender for the same player — so isolation goes
-/// through this signal and the task deregisters itself once it has actually exited.
-///
-/// Public only because it appears in the [`Sessions`] alias; its fields are
-/// private, so the roster is built and read solely through this module.
+/// Per-slot roster entry. Shutdown goes through the entry's signal so the
+/// link task closes and deregisters itself cleanly (preventing a replacement
+/// from registering while the old task still runs).
 pub struct SlotEntry {
     forward: ForwardSink,
     /// Per-origin next-needed cursors from this connection's handshake. Mesh recovery can

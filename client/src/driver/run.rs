@@ -179,21 +179,14 @@ impl LinkDriver {
     /// or terminal failure as [`DriverError`] for the caller to re-dial through or
     /// end on.
     ///
-    /// Multiplexes over one task: receiving the client's peers' turns and handing
-    /// them to the game, sending the turns the game produced, flushing ack-only
-    /// packets during outbound silence, driving the ack-beacon side-channel that
-    /// keeps the unacked window bounded under loss, sending the game's end-of-game
-    /// result report the moment it arrives, and — once the game signals its own
-    /// departure — announcing that leave to the relay after the outbound queue and
-    /// unacked window have drained (and the result, if one was expected, has been
-    /// sent).
+    /// Drives one active relay connection: receives peer turns, sends local
+    /// turns, runs maintenance flushes and the ack-beacon side-channel, forwards
+    /// end-of-game results, and drains outbound turns before announcing a clean
+    /// leave.
     ///
-    /// The beacon is two uni-streams — one each direction — and its read half runs
-    /// in a dedicated task so a partial stream read is never dropped mid-frame
-    /// inside a `select!` branch (which would desync the framing and hand a
-    /// garbage `(slot, cursor)` to `retire_through`); the task forwards each
-    /// complete `(slot, cursor)` over an mpsc channel, whose `recv` *is*
-    /// cancel-safe.
+    /// The beacon read half runs in a dedicated task so `read_exact` is never
+    /// cancelled mid-frame inside `select!`; it coalesces complete `(slot, cursor)`
+    /// frames into `BeaconCursors`, whose `recv` is cancel-safe.
     pub(super) async fn session(
         link: &mut Link,
         seam: &mut GameSeam,

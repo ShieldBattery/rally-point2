@@ -4,17 +4,12 @@ syntax = "proto3";
 // buf:lint:ignore PACKAGE_VERSION_SUFFIX
 package rally_point.wire;
 
-// One QUIC datagram's worth on a single link (client <-> relay or relay <-> relay).
-// Carries redundant payloads plus the ack state for the peer's packets on this
-// link. Recovery is app-level, not QUIC's: unacked payloads are repacked into
-// later packets until a packet carrying them is acked.
-//
-// netcode v2 replaces Storm's UDP transport wholesale (Seq1/Seq2/resend/checksum
-// are gone, not tunneled): the game hooks at the turn/command layer, so these
-// fields + QUIC take over sequencing, acks, integrity, and recovery. Datagrams
-// carry the command stream — both lobby and in-game commands behave the same way
-// (sequence-ordered, lockstep). Truly reliable side-channels (chat, resync, and
-// possibly lobby setup) ride reliable QUIC streams with their own schema.
+// One QUIC datagram on a single link (client <-> relay or relay <-> relay).
+// Carries fresh + redundant unacked payloads and selective acks for the peer's
+// packets. Replaces Storm's UDP framing directly: QUIC + Packet own sequencing,
+// acks, integrity, and loss recovery for lockstep/rollback turns, while
+// side-channels (oversize turns, lobby commands, chat, leaves, directives) ride
+// the reliable ControlFrame / MeshControlFrame streams below.
 message Packet {
   // This packet's sequence number on this link. Resets each QUIC connection
   // (which is per-game), so the magnitude stays small.

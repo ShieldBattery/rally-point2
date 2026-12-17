@@ -629,12 +629,9 @@ pub async fn run_slot_link(
                     break 'serve;
                 }
             }
-            // The client pushed a delivered-through cursor over the beacon stream.
-            // The reader task assembled the complete frame off a cancel-safe path;
-            // `mpsc::Receiver::recv` is cancel-safe in select!. The
-            // `if beacon_alive` precondition disables this branch once the reader
-            // task ends — otherwise `recv()` returns `None` on every poll, an
-            // always-ready future that would spin the loop at 100% CPU.
+            // Coalesced per-slot delivered-through cursor from the cancel-safe
+            // beacon reader task. Gated on `beacon_alive` so a closed reader
+            // doesn't spin `select!` on immediate `None`.
             received = beacon_rx.recv(), if beacon_alive => {
                 match received {
                     Some((beacon_slot, cursor)) => {
