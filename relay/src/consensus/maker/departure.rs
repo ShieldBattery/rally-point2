@@ -75,7 +75,9 @@ pub(in crate::consensus) struct Departure {
     pub(in crate::consensus) result: Option<ResultEcho>,
     /// The number of this slot's turns in its home relay's gap-free forwarded
     /// prefix at the departure — the exact count of the slot's turns any client
-    /// can ever consume (the home forwards nothing past it), and therefore the
+    /// can ever consume (the turn at the count never entered the mesh, and
+    /// clients release a slot's turns only as a gap-free run, so nothing at or
+    /// past it can reach a game), and therefore the
     /// count every client consumes before applying the leave
     /// (`LeaveDirective::final_turn_count`). Home-authored from the
     /// session-level forward gate (see `crate::mesh::forwarded_count` — state
@@ -89,10 +91,15 @@ pub(in crate::consensus) struct Departure {
     /// Whether `final_turn_count` on a DROPPED departure carries the
     /// finalization proof: the home marked the slot's generation terminal
     /// (refusing future admission and fencing its turn ingress) and only then
-    /// snapshotted the count, so nothing past it can ever enter the mesh.
-    /// Sticky across merges — once proven, proven. Without it a dropped
+    /// snapshotted the count, so the turn at the count can never enter the
+    /// mesh. Sticky across merges — once proven, proven. Without it a dropped
     /// record's count is never emitted (see `commit_leave`).
     pub(in crate::consensus) finalized: bool,
+    /// On the home that sealed a count below receipts its forward gate holds
+    /// above a gap, exactly those receipts as runs, answered with the count on
+    /// every repeat of the finalization. Home-local: never carried in a
+    /// departure frame, and empty for a gap-free count or on any other relay.
+    pub(in crate::consensus) sealed_above_count: Vec<SeqRun>,
     /// Physical connection generation that authored this departure. Stored on
     /// the record itself so Join-time reconciliation cannot accidentally stamp
     /// it with a newer generation from mutable live-link state.
@@ -121,41 +128,6 @@ impl Departure {
             self.connection_epoch,
         )
     }
-}
-
-/// The home-side outcome of a drop finalization (see [`DecisionMakers::finalize_drop`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FinalizeOutcome {
-    /// The slot's generation is sealed terminal and `final_turn_count` is its
-    /// gap-free forwarded count — the authority may decide the leave with it.
-    Finalized {
-        /// The sealed count.
-        final_turn_count: u64,
-    },
-    /// The slot has a live (reconnected) generation — the drop must not be
-    /// decided; the game continues with the slot present.
-    RejectedLive,
-    /// This relay holds no gap-free forwarded prefix for the slot (a
-    /// collapsed sparse window, a post-rehome home with no cursor
-    /// continuity, or no maker at all). The drop stays undecided — never a
-    /// frame-scheduled fallback, which is exactly the unsoundness
-    /// finalization exists to remove.
-    RejectedNoCursor,
-}
-
-/// What the home relay's session-level forward gate holds for a slot whose drop
-/// is being finalized: the cursor read [`DecisionMakers::finalize_drop`] seals.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ForwardGateReading {
-    /// The slot's seqs `0..n` were forwarded without a gap.
-    Count(u64),
-    /// The gate holds no record of any turn from the slot. Whether that means
-    /// none ever entered the game, or only that this relay never saw them, is
-    /// the maker's to judge (see `DecisionMaker::home_forwarded_nothing`).
-    NeverForwarded,
-    /// Turns were recorded, but they are not exactly seqs `0..n`: the prefix
-    /// was collapsed over a gap, or some recorded seq sits above a gap.
-    Unsound,
 }
 
 impl DecisionMaker {
@@ -371,147 +343,6 @@ impl DecisionMaker {
         self.delivery.forget_slot(slot);
     }
 
-    /// Seals `slot`'s generation terminally-in-progress so its gap-free
-    /// forwarded count can be snapshotted, or answers the request outright.
-    ///
-    /// `Ok(())` means the seal is installed and the caller must now read the
-    /// cursor and hand the result to
-    /// [`finish_finalize`](Self::finish_finalize); `Err` is the whole answer,
-    /// with nothing sealed. The snapshot the caller then takes is stable
-    /// because the slot has no live link (checked here, under the same lock
-    /// admission uses) and the seal refuses any new one; the slot's own home is
-    /// the only ingress that feeds its cursor.
-    ///
-    /// Idempotent: a re-request after the leave was already decided answers
-    /// from the decided directive's finalized count (or `RejectedLive` when the
-    /// slot was decided without one — nothing here may ever contradict a
-    /// decided leave), and one for a departure already sealed with a count
-    /// answers with that count, leaving the seal standing. Re-reading the
-    /// cursor instead could answer a different count than the one already
-    /// handed out, or lift the seal the first answer rests on.
-    ///
-    /// `requested_epoch` is the departed connection generation the requester is
-    /// finalizing, checked against this relay's own departure record for the
-    /// slot: a mismatch means the request describes a generation this home has
-    /// moved past (the slot reconnected and dropped again since the request was
-    /// authored, or the record was seeded by a rehome), and sealing against it
-    /// would answer for the wrong departure — rejected as `RejectedLive` so the
-    /// requester re-asks with its current record.
-    pub(in crate::consensus) fn seal_for_finalize(
-        &mut self,
-        slot: SlotId,
-        requested_epoch: Option<u64>,
-    ) -> Result<(), FinalizeOutcome> {
-        if let Some(decided) = self.decided_leaves.get(&slot) {
-            return Err(match (decided.finalized, decided.final_turn_count) {
-                (true, Some(final_turn_count)) => FinalizeOutcome::Finalized { final_turn_count },
-                _ => FinalizeOutcome::RejectedLive,
-            });
-        }
-        if self.connection_is_up(slot) {
-            return Err(FinalizeOutcome::RejectedLive);
-        }
-        if self.departure_epoch(slot) != requested_epoch {
-            return Err(FinalizeOutcome::RejectedLive);
-        }
-        if let Some(final_turn_count) = self
-            .departures
-            .get(&slot)
-            .filter(|departure| departure.finalized)
-            .and_then(|departure| departure.final_turn_count)
-        {
-            return Err(FinalizeOutcome::Finalized { final_turn_count });
-        }
-        // A home gained mid-session (rehome) has a cursor covering only what
-        // it forwarded itself, not the slot's whole ingress history — a
-        // non-`None` prefix can still stop short of turns other relays'
-        // clients already consumed, so it must never be sealed as a count.
-        if self.rehomed_homes.contains(&slot) {
-            return Err(FinalizeOutcome::RejectedNoCursor);
-        }
-        // Before any game loop runs (no slot has reported its loop started,
-        // and no framed turn exists anywhere or on the slot's own record),
-        // nothing is stalled and the leave the count would feed has no
-        // scheduling basis — sealing admission here would only lock a lobby
-        // or loading slot out of rejoining while the decide side could never
-        // complete. Refuse without sealing; the drop stays held and a later
-        // request, once a loop runs, finalizes normally.
-        if !self.counted_leave_schedulable(slot) {
-            return Err(FinalizeOutcome::RejectedNoCursor);
-        }
-        self.finalizing_drops.insert(slot);
-        Ok(())
-    }
-
-    /// Completes a sealed finalization with the caller's forward-gate read:
-    /// stamps the count it yields into the departure record with the
-    /// finalization proof, so the leave the authority then decides carries it
-    /// (see [`commit_leave`](Self::commit_leave)). With no count, the seal is
-    /// lifted again so a later reconnect can still resume the slot.
-    ///
-    /// A gate with no record of the slot yields a count of zero only when
-    /// [`home_forwarded_nothing`](Self::home_forwarded_nothing) holds; anywhere
-    /// else an empty gate is ignorance, not proof, and yields no count.
-    pub(in crate::consensus) fn finish_finalize(
-        &mut self,
-        slot: SlotId,
-        reading: ForwardGateReading,
-    ) -> FinalizeOutcome {
-        let count = match reading {
-            ForwardGateReading::Count(count) => Some(count),
-            ForwardGateReading::NeverForwarded if self.home_forwarded_nothing(slot) => Some(0),
-            ForwardGateReading::NeverForwarded | ForwardGateReading::Unsound => None,
-        };
-        match count {
-            Some(final_turn_count) => {
-                self.note_departure(
-                    slot,
-                    DepartureStamps {
-                        final_turn_count: Some(final_turn_count),
-                        finalized: true,
-                        ..DepartureStamps::default()
-                    },
-                    LEAVE_REASON_DROPPED,
-                    None,
-                );
-                FinalizeOutcome::Finalized { final_turn_count }
-            }
-            None => {
-                self.finalizing_drops.remove(&slot);
-                FinalizeOutcome::RejectedNoCursor
-            }
-        }
-    }
-
-    /// Whether this relay knows first-hand that none of `slot`'s turns ever
-    /// entered the game, so that a forward gate with no record of the slot
-    /// is a count of zero rather than a gap in this relay's knowledge.
-    ///
-    /// The slot's home is its single ingress: every turn it originates enters
-    /// the mesh through that home's forward gate, recorded before it is sent
-    /// on. That makes an empty gate exact only on a home that has been the
-    /// slot's single ingress for the whole session: strictly homed here since
-    /// this maker's creation, never gained by a rehome or seeded by a resumed
-    /// descriptor (`rehomed_homes`). The maker's own record of home turns
-    /// forwarded (`forwarded_slots`), which lives as long as the session's
-    /// descriptor rather than as long as the gate's per-session state, must
-    /// agree, and so must the departure record: a slot that ever produced a
-    /// framed turn forwarded it here. Any disagreement leaves the count
-    /// unknown.
-    ///
-    /// Nothing can arrive after the answer: the slot's link is down, its turns
-    /// are handled inline by that link's task, and the finalization seal
-    /// refuses any new one.
-    fn home_forwarded_nothing(&self, slot: SlotId) -> bool {
-        self.strictly_homes(slot)
-            && !self.rehomed_homes.contains(&slot)
-            && !self.forwarded_slots.contains(&slot)
-            && self
-                .departures
-                .get(&slot)
-                .is_some_and(|departure| departure.last_frame.is_none())
-    }
-
     /// The slots whose leave this relay has already decided or cached for this
     /// session (the keys of `decided_leaves`). Read at a session-emptied teardown
     /// so the drop-hold sweep can tell a hold that already reflects a decided leave
@@ -682,6 +513,7 @@ impl DecisionMaker {
                     reason,
                     final_turn_count,
                     finalized,
+                    sealed_above_count: Vec::new(),
                     connection_epoch,
                     evict_sync_ordinal,
                 });

@@ -222,33 +222,60 @@ impl DecisionMakers {
     /// `read_cursor` (the caller passes this relay's session-level forward-gate
     /// cursor read). The decisions are the maker's — see
     /// `DecisionMaker::seal_for_finalize` for what is refused and why, and
-    /// `DecisionMaker::finish_finalize` for what a count does to the record.
+    /// `DecisionMaker::finish_finalize` for what a count does to the record and
+    /// when `accepts_gapped_count` (whether the requester can act on a count
+    /// below receipts above a gap) lets a gapped gate yield one.
     ///
     /// The cursor read runs between two acquisitions of the registry lock, never
     /// under one: it is the caller's own I/O-free but foreign read, and the seal
-    /// is what makes the gap safe.
+    /// is what makes the gap safe. Two requests for the same slot can therefore
+    /// overlap, and one at a time owns an in-progress seal: a request arriving
+    /// while another is between its seal and its read is answered
+    /// `RejectedNoCursor` without touching that seal. The seal names the attempt
+    /// that installed it, and the second acquisition completes only against that
+    /// seal, so an attempt whose maker was retired and recreated across the read
+    /// neither stamps a count on the new maker nor lifts a seal installed there.
     pub fn finalize_drop(
         &self,
         key: &SessionKey,
         slot: SlotId,
         requested_epoch: Option<u64>,
+        accepts_gapped_count: bool,
         read_cursor: impl FnOnce() -> ForwardGateReading,
     ) -> FinalizeOutcome {
-        {
+        let attempt = {
             let mut makers = self.lock();
             let Some(maker) = makers.get_mut(key) else {
                 return FinalizeOutcome::RejectedNoCursor;
             };
-            if let Err(outcome) = maker.seal_for_finalize(slot, requested_epoch) {
-                return outcome;
+            match maker.seal_for_finalize(slot, requested_epoch) {
+                Ok(attempt) => attempt,
+                Err(outcome) => return outcome,
             }
-        }
+        };
         let reading = read_cursor();
         let mut makers = self.lock();
         match makers.get_mut(key) {
-            Some(maker) => maker.finish_finalize(slot, reading),
+            Some(maker) => maker.finish_finalize(slot, attempt, reading, accepts_gapped_count),
             None => FinalizeOutcome::RejectedNoCursor,
         }
+    }
+
+    /// Stamps a home-sealed count onto `slot`'s departure of generation `epoch`
+    /// (see `DecisionMaker::stamp_finalized_count`). `false`, with nothing
+    /// changed, when the slot is connected, its departure is of another
+    /// generation, or no maker exists.
+    #[must_use]
+    pub(crate) fn stamp_finalized_count(
+        &self,
+        key: &SessionKey,
+        slot: SlotId,
+        epoch: Option<u64>,
+        final_turn_count: u64,
+    ) -> bool {
+        self.lock()
+            .get_mut(key)
+            .is_some_and(|maker| maker.stamp_finalized_count(slot, epoch, final_turn_count))
     }
 
     /// The connection generation recorded on `slot`'s departure, if any — echoed

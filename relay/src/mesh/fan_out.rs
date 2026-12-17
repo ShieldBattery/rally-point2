@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use rally_point_proto::ids::{SessionId, SlotId};
 use rally_point_proto::messages::{
-    FinalizeDrop, FinalizeDropResult, GameChat, LeaveDirective, LobbyCommand, MeshControlFrame,
-    Payload, PlayerSkin, SessionClock, mesh_control_frame,
+    FinalizeDrop, FinalizeDropResult, ForwardedSeqRun, GameChat, LeaveDirective, LobbyCommand,
+    MeshControlFrame, Payload, PlayerSkin, SessionClock, mesh_control_frame,
 };
 use tokio::sync::{Notify, mpsc};
 
@@ -412,7 +412,9 @@ pub(crate) fn fan_out_request_drop(
 /// drop. Sent to every peer serving `key` — the one relay whose descriptor
 /// strictly homes the slot self-selects and answers; the rest ignore it.
 /// Idempotent by design: every honored drop request re-sends it until a
-/// result decides the leave.
+/// result decides the leave. It always says this relay can act on a count
+/// below receipts the home holds above a gap: its staleness check excuses
+/// exactly the receipts the result lists above the count.
 pub(crate) fn fan_out_finalize_drop(
     links: &MeshLinks,
     key: &SessionKey,
@@ -427,6 +429,7 @@ pub(crate) fn fan_out_finalize_drop(
             kind: Some(mesh_control_frame::Kind::FinalizeDrop(FinalizeDrop {
                 slot: u32::from(target.0),
                 connection_epoch,
+                accepts_gapped_count: true,
             })),
         },
     );
@@ -442,13 +445,26 @@ pub(crate) fn fan_out_finalize_drop_result(
     connection_epoch: Option<u64>,
     outcome: crate::consensus::FinalizeOutcome,
 ) {
-    let (outcome, final_turn_count) = match outcome {
-        crate::consensus::FinalizeOutcome::Finalized { final_turn_count } => {
-            (FINALIZE_OUTCOME_FINALIZED, Some(final_turn_count))
+    let (outcome, final_turn_count, forwarded_above_count) = match outcome {
+        crate::consensus::FinalizeOutcome::Finalized {
+            final_turn_count,
+            forwarded_above_count,
+        } => (
+            FINALIZE_OUTCOME_FINALIZED,
+            Some(final_turn_count),
+            forwarded_above_count
+                .into_iter()
+                .map(|run| ForwardedSeqRun {
+                    first: run.first,
+                    last: run.last,
+                })
+                .collect(),
+        ),
+        crate::consensus::FinalizeOutcome::RejectedLive => {
+            (FINALIZE_OUTCOME_REJECTED_LIVE, None, Vec::new())
         }
-        crate::consensus::FinalizeOutcome::RejectedLive => (FINALIZE_OUTCOME_REJECTED_LIVE, None),
         crate::consensus::FinalizeOutcome::RejectedNoCursor => {
-            (FINALIZE_OUTCOME_REJECTED_NO_CURSOR, None)
+            (FINALIZE_OUTCOME_REJECTED_NO_CURSOR, None, Vec::new())
         }
     };
     fan_out_control(
@@ -462,6 +478,7 @@ pub(crate) fn fan_out_finalize_drop_result(
                     connection_epoch,
                     outcome,
                     final_turn_count,
+                    forwarded_above_count,
                 },
             )),
         },

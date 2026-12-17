@@ -41,6 +41,44 @@ async fn an_honored_drop_finalizes_at_the_local_home() {
     assert!(!holds.is_pending(&k, SlotId(1)), "the hold was claimed");
 }
 
+/// The same honor when the departed slot's link died during loss, leaving a
+/// hole in the gate below receipts above it: this relay is both the home and
+/// the authority, so it seals the gap-free prefix and decides the leave with
+/// it, its own receipts above the hole being the ones it recorded.
+#[tokio::test]
+async fn an_honored_drop_over_a_hole_finalizes_at_the_prefix_count() {
+    let k = key();
+    let mut h = drop_hold_harness(&k, SlotId(0), SlotId(1), Some(&[0, 1]));
+    let holds = DropHolds::new(IMMEDIATE_UNLOCK, UNREACHABLE_UNLOCK);
+    hold_or_decide_leave(
+        &holds,
+        &h.makers,
+        &h.sessions,
+        &h.mesh_links,
+        &k,
+        SlotId(1),
+        LEAVE_REASON_DROPPED,
+    );
+    // Seq 3 was lost; 5 and 6 made it through before the link died.
+    for seq in [0, 1, 2, 5, 6] {
+        let _ = crate::mesh::mark_seen(&h.seen, &k, SlotId(1), seq);
+    }
+
+    honor_drop_request(&h.sessions, &h.mesh(&holds), &k, SlotId(1), 0);
+
+    let leave = h
+        .inbox
+        .try_recv_leave()
+        .expect("the finalized drop's leave reaches the survivor");
+    assert_eq!(
+        leave.final_turn_count,
+        Some(3),
+        "the leave carries the gap-free prefix count",
+    );
+    assert!(leave.finalized);
+    assert!(!holds.is_pending(&k, SlotId(1)), "the hold was claimed");
+}
+
 /// The same honor with no gap-free cursor fails closed: no leave, and the
 /// hold stays for a retry — never a frame-scheduled fallback.
 #[tokio::test]
@@ -187,7 +225,7 @@ async fn an_honored_drop_before_any_game_loop_runs_stays_undecided() {
     assert!(h.inbox.try_recv_leave().is_none());
     assert!(holds.is_pending(&k, SlotId(1)));
     assert_eq!(
-        h.makers.finalize_drop(&k, SlotId(1), None, || {
+        h.makers.finalize_drop(&k, SlotId(1), None, true, || {
             crate::consensus::ForwardGateReading::NeverForwarded
         }),
         crate::consensus::FinalizeOutcome::RejectedNoCursor,

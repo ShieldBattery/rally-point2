@@ -34,9 +34,11 @@
 //!   Deduping by slot makes the re-derivation a no-op for clients that already
 //!   have it and the real thing for clients that missed the original. And unlike
 //!   a buffer change, a leave can never arrive "too late": consumption of the
-//!   departed slot's turns parks at `final_turn_count` (the relay forwards
-//!   nothing past it), so the count comparison holds from the right step onward
-//!   no matter when the directive lands — there is no moot directive to drop.
+//!   departed slot's turns parks at `final_turn_count` (the turn at the count
+//!   never entered the mesh, and the driver releases a slot's turns only as a
+//!   gap-free run, so none past it is ever consumed), so the count comparison
+//!   holds from the right step onward no matter when the directive lands —
+//!   there is no moot directive to drop.
 //!
 //! **The relay's half of the contract:** every directive the relay ever emits for
 //! a given slot must carry the *same* `final_turn_count`, `apply_at_frame`, and
@@ -190,9 +192,11 @@ impl LeaveTracker {
     /// the count. Turn consumption is lockstep-deterministic (every client
     /// dispatches the identical relay-forwarded set, one turn per slot per step),
     /// so every client surfaces the leave at the same simulated step with no
-    /// trust in anyone's frame stamps. The relay forwards nothing past the
-    /// count, so consumption parks exactly there and the comparison holds from
-    /// the right step onward.
+    /// trust in anyone's frame stamps. The turn at the count never entered the
+    /// mesh, and the driver releases a slot's turns only as a gap-free run, so
+    /// turns past it that the relay forwarded earlier stay buffered behind that
+    /// gap: consumption parks exactly at the count and the comparison holds
+    /// from the right step onward.
     ///
     /// A directive without the count (a relay that predates it) falls back to
     /// `next_frame >= apply_at_frame` — the frame the game is about to simulate

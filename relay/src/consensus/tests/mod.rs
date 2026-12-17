@@ -23,6 +23,7 @@ mod directive;
 mod epochs;
 mod evidence;
 mod finalize;
+mod finalize_overlap;
 mod homing;
 mod initial_depth;
 mod leave_clamp;

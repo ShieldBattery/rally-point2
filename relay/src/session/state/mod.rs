@@ -214,6 +214,29 @@ impl SessionState {
                 (transition.admission, transition.consume_hold)
             })
     }
+
+    /// Atomically claims `slot`'s drop hold for a home-finalized decide and
+    /// stamps the sealed count onto the departure the hold stands for.
+    ///
+    /// `epoch` is the connection generation the count was sealed for. The
+    /// claim succeeds only while the hold is pending, the slot is still down
+    /// and its departure is still of that generation, all read under the lock
+    /// pair a reconnect resolves under. So a reconnect that lands first leaves
+    /// nothing claimed or stamped, and one that lands after finds a departure
+    /// with no hold and is refused. `true` means the caller owns the decide.
+    #[must_use]
+    pub(crate) fn claim_finalized_drop(
+        &self,
+        key: &SessionKey,
+        slot: SlotId,
+        epoch: Option<u64>,
+        final_turn_count: u64,
+    ) -> bool {
+        self.drop_holds.claim_with(key, slot, || {
+            self.decision_makers
+                .stamp_finalized_count(key, slot, epoch, final_turn_count)
+        })
+    }
 }
 
 /// The three phases of a session's teardown on this relay, in the order they

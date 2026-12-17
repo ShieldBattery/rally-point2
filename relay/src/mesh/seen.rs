@@ -8,7 +8,7 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use rally_point_proto::ids::SlotId;
 
-use crate::consensus::ForwardGateReading;
+use crate::consensus::{ForwardGateReading, MAX_FORWARDED_RUNS, SeqRun};
 use crate::key::SessionKey;
 
 /// Session-level forward-once gate: records which `(slot, seq)` turns have
@@ -321,18 +321,25 @@ pub fn forwarded_count(registries: &SeenRegistries, key: &SessionKey, slot: Slot
 }
 
 /// What a drop finalization may seal from this gate for `slot`: the count of a
-/// recorded set that is exactly seqs `0..n` ([`ForwardGateReading::Count`]), no
-/// record of the slot at all ([`ForwardGateReading::NeverForwarded`] — no
-/// session state, or none for the slot), or anything else
-/// ([`ForwardGateReading::Unsound`] — a collapsed prefix, or any recorded seq
-/// above a gap).
+/// recorded set that is exactly seqs `0..n` ([`ForwardGateReading::Count`]),
+/// the gap-free count of a set that also holds receipts above a gap, with those
+/// receipts as runs ([`ForwardGateReading::Gapped`], a count of 0 when seq 0
+/// itself is missing), no record of the slot at all
+/// ([`ForwardGateReading::NeverForwarded`] — no session state, or none for the
+/// slot), or no count at all ([`ForwardGateReading::Unsound`]): a prefix
+/// collapsed over a gap, which no longer counts only turns that were really
+/// forwarded, or receipts above the gap in more than [`MAX_FORWARDED_RUNS`]
+/// runs, too many to answer with.
 ///
 /// Stricter than [`forwarded_count`], which counts the prefix and ignores
-/// sparse receipts above it. A finalized count must sit above every receipt
-/// any relay holds, or the authority refuses it as stale (see
-/// [`highest_forwarded_seq`]); a home whose own gate already holds a turn past
-/// its prefix would seal a count the authority can never accept, and the seal
-/// would only refuse the reconnect whose resend could close the gap. See
+/// sparse receipts above it. Sealing the prefix count of a gapped gate is sound
+/// because the home is the slot's single ingress: once the seal stands, the
+/// turn at the count never enters the mesh, and clients release a slot's turns
+/// to the game only as a gap-free run, so none of the receipts above the gap
+/// can ever be released to a game. Only an authority told exactly which
+/// receipts above the count the home recorded can tell them apart from turns
+/// that entered elsewhere (see [`stale_receipt`]), so the maker seals a gapped
+/// count only for a requester that says it can. See
 /// [`crate::consensus::DecisionMakers::finalize_drop`] for how the maker reads
 /// each answer.
 pub fn forward_gate_reading(
@@ -344,33 +351,89 @@ pub fn forward_gate_reading(
     let Some(state) = roster.get(key).and_then(|seen| seen.slots.get(&slot)) else {
         return ForwardGateReading::NeverForwarded;
     };
-    if state.prefix_collapsed || !state.ahead.is_empty() {
+    if state.prefix_collapsed {
         return ForwardGateReading::Unsound;
     }
     // A prefix top of `u64::MAX` has no representable successor; no real
     // session approaches it, and answering no count is safe.
-    state
-        .forwarded_through
-        .and_then(|through| through.checked_add(1))
-        .map_or(ForwardGateReading::Unsound, ForwardGateReading::Count)
+    let count = match state.forwarded_through {
+        Some(through) => match through.checked_add(1) {
+            Some(count) => count,
+            None => return ForwardGateReading::Unsound,
+        },
+        None => 0,
+    };
+    if state.ahead.is_empty() {
+        return match state.forwarded_through {
+            Some(_) => ForwardGateReading::Count(count),
+            None => ForwardGateReading::Unsound,
+        };
+    }
+    // Every sparse seq sits above the prefix's successor (the contiguous-run
+    // fold absorbs that one), so each run starts above the count.
+    let mut above: Vec<SeqRun> = Vec::new();
+    for &seq in &state.ahead {
+        match above.last_mut() {
+            Some(run) if run.last.checked_add(1) == Some(seq) => run.last = seq,
+            _ => {
+                if above.len() == MAX_FORWARDED_RUNS {
+                    return ForwardGateReading::Unsound;
+                }
+                above.push(SeqRun {
+                    first: seq,
+                    last: seq,
+                });
+            }
+        }
+    }
+    ForwardGateReading::Gapped { count, above }
 }
 
-/// The highest of `slot`'s seqs this gate has recorded, in its gap-free prefix
-/// or above a gap, or `None` when it has recorded none. A relay holding a
-/// receipt at or past a finalized count is proof the count is stale: the seal
-/// leaves nothing past the count able to enter the game, so a turn there
-/// entered through an ingress the seal did not cover. Sparse receipts count as
-/// much as prefix ones — a survivor that later receives the missing turns below
-/// one would consume past the count.
-pub fn highest_forwarded_seq(
+/// The lowest receipt in this gate at or past a finalized `count` for `slot`
+/// that the sealing home did not record, proving the count stale, or `None`
+/// when the count stands.
+///
+/// No turn at or past a finalized count can ever be released to a game: the
+/// home's seal keeps seq `count` out of the mesh, and clients release a slot's
+/// turns only as a gap-free run. The receipts the home recorded above the count
+/// before its seal (`home_above`, its runs, ascending and each above `count`)
+/// entered the mesh through it and are harmless here. Any other receipt at or
+/// past the count entered through an ingress the seal does not cover (the slot
+/// reconnected elsewhere and played on while the answer was in flight), and a
+/// survivor that later received the turns below it could consume past the
+/// count.
+///
+/// A gap-free prefix here reaching the count holds seq `count` itself, which
+/// no run covers, so it answers `count`. A sparse receipt at or past the count
+/// is stale unless a run covers it, whatever this relay's own gaps below it;
+/// sparse receipts below the count are irrelevant. With no runs every receipt
+/// at or past the count is stale. A prefix collapsed over a gap reads as
+/// holding every seq up to its top, as the forward-once gate treats it.
+pub fn stale_receipt(
     registries: &SeenRegistries,
     key: &SessionKey,
     slot: SlotId,
+    count: u64,
+    home_above: &[SeqRun],
 ) -> Option<u64> {
     let roster = registries.lock();
     let state = roster.get(key)?.slots.get(&slot)?;
-    // Every sparse seq sits above the prefix top.
-    state.ahead.last().copied().or(state.forwarded_through)
+    if state
+        .forwarded_through
+        .is_some_and(|through| through >= count)
+    {
+        return Some(count);
+    }
+    // Both sides ascend, so one merge walk settles every receipt: runs ending
+    // below a receipt can cover no later one either.
+    let mut runs = home_above.iter().peekable();
+    for &seq in state.ahead.range(count..) {
+        while runs.next_if(|run| run.last < seq).is_some() {}
+        if !runs.peek().is_some_and(|run| run.first <= seq) {
+            return Some(seq);
+        }
+    }
+    None
 }
 
 /// A snapshot of `key`'s forward-gate cursors, as "next needed seq" per slot —

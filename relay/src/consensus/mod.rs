@@ -285,7 +285,8 @@ use sync::*;
 pub use law::ControlLaw;
 pub use maker::{
     CLOCK_ANCHOR_QUIET, ClockUpdate, DecisionMaker, DepartureStamps, DesyncEviction, EvictionCause,
-    FinalizeOutcome, ForwardGateReading, MeshRtt, RecordedDeparture, SilentSlot,
+    FinalizeOutcome, ForwardGateReading, MAX_FORWARDED_RUNS, MeshRtt, RecordedDeparture, SeqRun,
+    SilentSlot,
 };
 pub use registry::LobbyCommandVerdict;
 pub(crate) use registry::next_evidence_sequence;

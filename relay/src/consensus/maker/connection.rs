@@ -350,9 +350,10 @@ impl DecisionMaker {
         // A drop mid-finalization is terminal-in-progress: the home has
         // sealed the generation and is snapshotting (or has snapshotted) the
         // count, and an admission here would push turns past it. Refuse
-        // without consuming the hold — if the finalization fails to produce a
-        // count, the mark is lifted and a later reconnect resumes normally.
-        if self.finalizing_drops.contains(&slot) {
+        // without consuming the hold — if the attempt holding the seal fails
+        // to produce a count, it lifts the mark and a later reconnect resumes
+        // normally.
+        if self.finalizing_drops.contains_key(&slot) {
             return ReconnectTransition {
                 admission: ReconnectAdmission::Rejected,
                 consume_hold: false,

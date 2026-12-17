@@ -205,22 +205,32 @@ pub(crate) fn honor_drop_request(
             // and undecided, never frame-scheduled.
             if decision_makers.finalized_drops_enabled(key) {
                 if decision_makers.strictly_homes(key, target) {
-                    let outcome = finalize_home_drop(
-                        mesh,
-                        key,
-                        target,
-                        decision_makers.departure_epoch(key, target),
-                    );
+                    // This relay is the authority acting on its own answer, so
+                    // it can act on a count below receipts above a gap.
+                    let connection_epoch = decision_makers.departure_epoch(key, target);
+                    let outcome = finalize_home_drop(mesh, key, target, connection_epoch, true);
                     tracing::info!(
                         tenant = key.tenant.as_ref(),
                         session = key.session.0,
                         target = target.0,
                         requester,
-                        ?outcome,
+                        %outcome,
                         "honoring manual drop request via local finalization",
                     );
-                    if let consensus::FinalizeOutcome::Finalized { final_turn_count } = outcome {
-                        complete_finalized_drop(sessions, mesh, key, target, final_turn_count);
+                    if let consensus::FinalizeOutcome::Finalized {
+                        final_turn_count,
+                        forwarded_above_count,
+                    } = outcome
+                    {
+                        complete_finalized_drop(
+                            sessions,
+                            mesh,
+                            key,
+                            target,
+                            connection_epoch,
+                            final_turn_count,
+                            &forwarded_above_count,
+                        );
                     }
                 } else {
                     // A peer homes the target: ask it to finalize. The decide
@@ -330,20 +340,23 @@ pub(crate) fn honor_drop_request(
 /// its count: [`crate::consensus::DecisionMakers::finalize_drop`] against this
 /// relay's own forward gate for the slot, the only cursor a home's
 /// finalization may seal. `connection_epoch` is the departed generation being
-/// finalized. A refusal for want of a sealable cursor is recorded: the drop
-/// stays undecided and its survivors stalled, which is the signal worth
-/// keeping. Every home-side finalization goes through here, whatever asked for
-/// it.
+/// finalized, and `accepts_gapped_count` whether the authority the answer goes
+/// to can act on a count below receipts the gate holds above a gap. A refusal
+/// for want of a sealable cursor is recorded: the drop stays undecided and its
+/// survivors stalled, which is the signal worth keeping. Every home-side
+/// finalization goes through here, whatever asked for it.
 pub(crate) fn finalize_home_drop(
     mesh: &crate::mesh::MeshState,
     key: &SessionKey,
     slot: SlotId,
     connection_epoch: Option<u64>,
+    accepts_gapped_count: bool,
 ) -> consensus::FinalizeOutcome {
     let decision_makers = &mesh.session.decision_makers;
-    let outcome = decision_makers.finalize_drop(key, slot, connection_epoch, || {
-        crate::mesh::forward_gate_reading(&mesh.seen, key, slot)
-    });
+    let outcome =
+        decision_makers.finalize_drop(key, slot, connection_epoch, accepts_gapped_count, || {
+            crate::mesh::forward_gate_reading(&mesh.seen, key, slot)
+        });
     if outcome == consensus::FinalizeOutcome::RejectedNoCursor {
         decision_makers.flight_recorder().record(
             key,
@@ -393,17 +406,35 @@ pub(crate) fn finalize_evicted_drop(
             return;
         }
         let connection_epoch = decision_makers.departure_epoch(key, slot);
-        let outcome = finalize_home_drop(mesh, key, slot, connection_epoch);
+        // An unprompted answer cannot know whether the authority's build can
+        // act on a count below receipts above a gap, so only this relay's own
+        // authority accepts one. Elsewhere a gapped gate is refused unsealed,
+        // and the survivors' later drop request, which says what its authority
+        // accepts, finalizes it.
+        let is_authority = decision_makers.is_authority(key);
+        let outcome = finalize_home_drop(mesh, key, slot, connection_epoch, is_authority);
         tracing::info!(
             tenant = key.tenant.as_ref(),
             session = key.session.0,
             slot = slot.0,
-            ?outcome,
+            %outcome,
             "finalizing a desync-evicted slot's drop",
         );
-        if decision_makers.is_authority(key) {
-            if let consensus::FinalizeOutcome::Finalized { final_turn_count } = outcome {
-                complete_finalized_drop(sessions, mesh, key, slot, final_turn_count);
+        if is_authority {
+            if let consensus::FinalizeOutcome::Finalized {
+                final_turn_count,
+                forwarded_above_count,
+            } = outcome
+            {
+                complete_finalized_drop(
+                    sessions,
+                    mesh,
+                    key,
+                    slot,
+                    connection_epoch,
+                    final_turn_count,
+                    &forwarded_above_count,
+                );
                 // The decide may have been the last undecided departure
                 // deferring this relay's session-emptied close.
                 maybe_close_emptied_session(sessions, mesh, key);
@@ -420,49 +451,62 @@ pub(crate) fn finalize_evicted_drop(
     });
 }
 
-/// Completes a home-finalized drop on the authority: stamps the sealed count
-/// (with its proof) into the slot's departure record, releases the hold, and
-/// decides + broadcasts the leave, which then carries the count (see
-/// `commit_leave`). Shared by the local-home fast path
-/// ([`honor_drop_request`]) and the mesh `FinalizeDropResult` arm. A lost
-/// hold-claim race stands down exactly like the legacy honor path — the slot
-/// may be live again on a relay whose rejection is still in flight.
+/// Completes a home-finalized drop on the authority: claims the hold and
+/// stamps the sealed count (with its proof) into the slot's departure record
+/// in one step, then decides + broadcasts the leave, which carries the count
+/// (see `commit_leave`). Shared by the local-home fast path
+/// ([`honor_drop_request`]) and the mesh `FinalizeDropResult` arm.
+///
+/// `connection_epoch` is the departed generation the count was sealed for.
+/// The caller read it off the departure record before getting here, and a
+/// reconnect can land in between: connectivity updates and finalize results
+/// are dispatched concurrently. The claim therefore re-reads the generation
+/// together with the hold (see
+/// [`claim_finalized_drop`](crate::session::SessionState::claim_finalized_drop)),
+/// and a lost claim stands down with nothing stamped — the slot may be live
+/// again, or have dropped again under a newer generation.
+///
+/// `home_above` is every receipt the home recorded above the count before its
+/// seal, as ascending runs each starting above the count, empty for a gap-free
+/// count (see [`crate::mesh::stale_receipt`]).
 pub(crate) fn complete_finalized_drop(
     sessions: &Sessions,
     mesh: &crate::mesh::MeshState,
     key: &SessionKey,
     target: SlotId,
+    connection_epoch: Option<u64>,
     final_turn_count: u64,
+    home_above: &[consensus::SeqRun],
 ) {
-    let drop_holds = &mesh.session.drop_holds;
     let decision_makers = &mesh.session.decision_makers;
     let mesh_links = &mesh.links;
     let seen = &mesh.seen;
-    // Local staleness proof, checked before anything is stamped: if this
-    // relay's forward gate holds any of the slot's turns at a seq at or past
-    // the sealed count — in its gap-free prefix or above a gap — that turn
-    // entered the mesh through an ingress the seal does not cover: the slot
-    // reconnected (on a new home) and played on while this answer was in
-    // flight, or a relay that no longer homes the slot answered. The home is
-    // the slot's single ingress, so past the seal no legitimate turn can
-    // ever reach the count; a receipt there is proof, not suspicion. A
-    // receipt above a gap counts too: a survivor that later receives the
-    // turns below it would consume past the count before applying the leave.
-    // The epoch check at the mesh arm closes most of this; this closes the
-    // interleaving where the reconnect's own connectivity update is still in
-    // flight while its turns (datagrams, a different channel) have already
-    // arrived.
-    if let Some(highest) = crate::mesh::highest_forwarded_seq(seen, key, target)
-        && highest >= final_turn_count
+    // Local staleness proof, checked before anything is stamped. The home is
+    // the slot's single ingress and its seal keeps the turn at the count out
+    // of the mesh, so nothing at or past the count can ever be released to a
+    // game. The receipts the home recorded above the count before its seal
+    // are harmless; a receipt here of the turn at the count, or of any turn at
+    // or past it the home did not record, entered the mesh through an ingress
+    // the seal does not cover: the slot reconnected (on a new home) and played
+    // on while this answer was in flight, or a relay that no longer homes the
+    // slot answered. That is proof, not suspicion, above a gap too: a survivor
+    // that later receives the turns below it would consume past the count
+    // before applying the leave. The epoch check at the mesh arm closes most
+    // of this; this closes the interleaving where the reconnect's own
+    // connectivity update is still in flight while its turns (datagrams, a
+    // different channel) have already arrived.
+    if let Some(stale) = crate::mesh::stale_receipt(seen, key, target, final_turn_count, home_above)
     {
-        let forwarded = highest.saturating_add(1);
+        let forwarded = stale.saturating_add(1);
         tracing::warn!(
             tenant = key.tenant.as_ref(),
             session = key.session.0,
             target = target.0,
             final_turn_count,
-            highest_seq = highest,
-            "finalized count is stale; this relay already holds a turn past it — refusing",
+            home_runs = home_above.len(),
+            home_highest = ?home_above.last().map(|run| run.last),
+            stale_seq = stale,
+            "finalized count is stale; this relay holds a turn at or past it the home did not record — refusing",
         );
         decision_makers.flight_recorder().record(
             key,
@@ -499,17 +543,10 @@ pub(crate) fn complete_finalized_drop(
         );
         return;
     }
-    decision_makers.record_departure(
-        key,
-        target,
-        consensus::DepartureStamps {
-            final_turn_count: Some(final_turn_count),
-            finalized: true,
-            ..consensus::DepartureStamps::default()
-        },
-        LEAVE_REASON_DROPPED,
-    );
-    if drop_holds.release(key, target) {
+    if mesh
+        .session
+        .claim_finalized_drop(key, target, connection_epoch, final_turn_count)
+    {
         decide_and_broadcast_leave(
             decision_makers,
             sessions,

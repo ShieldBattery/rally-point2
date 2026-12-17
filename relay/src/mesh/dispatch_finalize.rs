@@ -4,8 +4,9 @@
 //! verdict named, which ends in that same handshake.
 
 use rally_point_proto::ids::SlotId;
-use rally_point_proto::messages::{EvictSlot, FinalizeDrop, FinalizeDropResult};
+use rally_point_proto::messages::{EvictSlot, FinalizeDrop, FinalizeDropResult, ForwardedSeqRun};
 
+use crate::consensus::{MAX_FORWARDED_RUNS, SeqRun};
 use crate::key::SessionKey;
 use crate::routing;
 
@@ -41,12 +42,18 @@ pub(super) fn dispatch_finalize_drop(request: FinalizeDrop, key: &SessionKey, me
     // A refusal for want of a cursor is the fail-closed branch: the drop
     // stays undecided (survivors remain stalled and may retry), never a
     // frame fallback.
-    let outcome = routing::finalize_home_drop(mesh, key, slot, request.connection_epoch);
+    let outcome = routing::finalize_home_drop(
+        mesh,
+        key,
+        slot,
+        request.connection_epoch,
+        request.accepts_gapped_count,
+    );
     tracing::info!(
         tenant = key.tenant.as_ref(),
         session = session_id.0,
         slot = slot.0,
-        ?outcome,
+        %outcome,
         "home-side drop finalization evaluated",
     );
     fan_out_finalize_drop_result(&mesh.links, key, slot, request.connection_epoch, outcome);
@@ -99,7 +106,30 @@ pub(super) fn dispatch_finalize_drop_result(
     }
     match (result.outcome, result.final_turn_count) {
         (FINALIZE_OUTCOME_FINALIZED, Some(final_turn_count)) => {
-            routing::complete_finalized_drop(sessions, mesh, key, slot, final_turn_count);
+            // Runs that break the wire contract excuse nothing: read as
+            // none, the staleness check refuses the count if this relay holds
+            // any receipt at or past it, the fail-closed direction.
+            let home_above = forwarded_runs(final_turn_count, &result.forwarded_above_count)
+                .unwrap_or_else(|| {
+                    tracing::warn!(
+                        tenant = key.tenant.as_ref(),
+                        session = session_id.0,
+                        slot = slot.0,
+                        final_turn_count,
+                        runs = result.forwarded_above_count.len(),
+                        "drop-finalization result lists malformed runs above its count; reading it as listing none",
+                    );
+                    Vec::new()
+                });
+            routing::complete_finalized_drop(
+                sessions,
+                mesh,
+                key,
+                slot,
+                result.connection_epoch,
+                final_turn_count,
+                &home_above,
+            );
             // The decide may have been the last undecided departure
             // deferring this relay's session-emptied close.
             routing::maybe_close_emptied_session(sessions, mesh, key);
@@ -138,6 +168,35 @@ pub(super) fn dispatch_finalize_drop_result(
             );
         }
     }
+}
+
+/// The receipts a FINALIZED result lists above its count `final_turn_count`,
+/// or `None` when the list breaks the wire contract: every run has `first <=
+/// last`, the runs ascend with a gap between each and the next (disjoint and
+/// maximal), the first starts strictly above the count, and there are at most
+/// [`MAX_FORWARDED_RUNS`] of them. The list is peer input, and the staleness
+/// check's single ordered walk over it is only exact for runs that keep this
+/// shape; a run covering the count would excuse the one receipt that always
+/// proves a count stale.
+fn forwarded_runs(final_turn_count: u64, wire: &[ForwardedSeqRun]) -> Option<Vec<SeqRun>> {
+    if wire.len() > MAX_FORWARDED_RUNS {
+        return None;
+    }
+    // The lowest seq the next run may start at; `None` once no seq is left
+    // above the previous run's gap.
+    let mut lowest = final_turn_count.checked_add(1);
+    let mut runs = Vec::with_capacity(wire.len());
+    for run in wire {
+        if run.first < lowest? || run.last < run.first {
+            return None;
+        }
+        lowest = run.last.checked_add(2);
+        runs.push(SeqRun {
+            first: run.first,
+            last: run.last,
+        });
+    }
+    Some(runs)
 }
 
 /// The authority's order to evict a slot its rollback verdict named. Every

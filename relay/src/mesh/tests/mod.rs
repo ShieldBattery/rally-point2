@@ -41,6 +41,7 @@ mod drop_request;
 mod evict_slot;
 mod fan_out_links;
 mod finalize_drop;
+mod finalize_gap;
 mod gating;
 mod join_departures;
 mod join_reconcile;
@@ -229,6 +230,85 @@ pub(super) fn finalize_fixture(
         mesh,
         key,
         joined,
+    }
+}
+
+/// The authority's `FinalizeDrop` for the subject slot, epoch-less, from an
+/// authority that accepts a gapped count.
+pub(super) fn finalize_request(fixture: &FinalizeFixture) -> MeshControlFrame {
+    finalize_request_accepting(fixture, true)
+}
+
+/// The authority's `FinalizeDrop` for the subject slot, epoch-less, saying
+/// whether it accepts a count below receipts above a gap.
+pub(super) fn finalize_request_accepting(
+    fixture: &FinalizeFixture,
+    accepts_gapped_count: bool,
+) -> MeshControlFrame {
+    MeshControlFrame {
+        session: fixture.key.session.0,
+        kind: Some(mesh_control_frame::Kind::FinalizeDrop(FinalizeDrop {
+            slot: u32::from(FINALIZE_SUBJECT_SLOT),
+            connection_epoch: None,
+            accepts_gapped_count,
+        })),
+    }
+}
+
+/// The `FinalizeDropResult` the home broadcast.
+pub(super) fn home_result(
+    ctl_rx: &mut tokio::sync::mpsc::UnboundedReceiver<MeshControlFrame>,
+) -> FinalizeDropResult {
+    match ctl_rx
+        .try_recv()
+        .expect("the home broadcast its answer")
+        .kind
+    {
+        Some(mesh_control_frame::Kind::FinalizeDropResult(result)) => {
+            assert_eq!(result.slot, u32::from(FINALIZE_SUBJECT_SLOT));
+            result
+        }
+        other => panic!("expected a FinalizeDropResult, got {other:?}"),
+    }
+}
+
+/// The outcome and count of the `FinalizeDropResult` the home broadcast.
+pub(super) fn home_answer(
+    ctl_rx: &mut tokio::sync::mpsc::UnboundedReceiver<MeshControlFrame>,
+) -> (u32, Option<u64>) {
+    let result = home_result(ctl_rx);
+    (result.outcome, result.final_turn_count)
+}
+
+/// `result` as it arrives at `fixture`'s relay.
+pub(super) fn result_frame(
+    fixture: &FinalizeFixture,
+    result: FinalizeDropResult,
+) -> MeshControlFrame {
+    MeshControlFrame {
+        session: fixture.key.session.0,
+        kind: Some(mesh_control_frame::Kind::FinalizeDropResult(result)),
+    }
+}
+
+/// The home's FINALIZED answer for the subject slot: sealed at `count`, under
+/// connection generation `epoch`.
+pub(super) fn finalized_result(
+    fixture: &FinalizeFixture,
+    epoch: Option<u64>,
+    count: u64,
+) -> MeshControlFrame {
+    MeshControlFrame {
+        session: fixture.key.session.0,
+        kind: Some(mesh_control_frame::Kind::FinalizeDropResult(
+            FinalizeDropResult {
+                slot: u32::from(FINALIZE_SUBJECT_SLOT),
+                connection_epoch: epoch,
+                outcome: FINALIZE_OUTCOME_FINALIZED,
+                final_turn_count: Some(count),
+                forwarded_above_count: Vec::new(),
+            },
+        )),
     }
 }
 

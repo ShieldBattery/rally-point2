@@ -287,11 +287,12 @@ pub enum FlightEvent {
     },
     /// The authority refused a home's FINALIZED answer because its own
     /// forward gate already holds one of the slot's turns at or past the
-    /// sealed count, in its gap-free prefix or above a gap — local proof that
-    /// turns beyond the count entered the mesh after the seal the answer
-    /// describes (a partition-delayed result from a home the slot has since
-    /// moved past). `forwarded` is one past the highest seq held. The drop
-    /// stays held; a later re-request answers from the slot's current state.
+    /// sealed count, in its gap-free prefix or above a gap, that the home did
+    /// not record before its seal — local proof that turns beyond the count
+    /// entered the mesh through an ingress the seal does not cover (a
+    /// partition-delayed result from a home the slot has since moved past).
+    /// `forwarded` is one past the lowest such seq held. The drop stays held;
+    /// a later re-request answers from the slot's current state.
     DropFinalizeStaleCount {
         slot: u8,
         sealed_count: u64,

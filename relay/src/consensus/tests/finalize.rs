@@ -1,5 +1,6 @@
 //! The finalized-drop seal: what a finalize accepts, what it refuses, and the proven turn count it admits.
 
+use super::maker::FinalizeAttempt;
 use super::*;
 
 /// The full home-side finalization: the seal lands, the count stamps the
@@ -16,11 +17,13 @@ fn finalize_drop_seals_stamps_and_the_leave_carries_the_count() {
         LEAVE_REASON_DROPPED,
     );
 
-    let outcome = registry.finalize_drop(&k, SlotId(1), None, || ForwardGateReading::Count(42));
+    let outcome =
+        registry.finalize_drop(&k, SlotId(1), None, true, || ForwardGateReading::Count(42));
     assert_eq!(
         outcome,
         FinalizeOutcome::Finalized {
-            final_turn_count: 42
+            final_turn_count: 42,
+            forwarded_above_count: Vec::new(),
         },
     );
     assert!(
@@ -29,7 +32,7 @@ fn finalize_drop_seals_stamps_and_the_leave_carries_the_count() {
             .get(&k)
             .unwrap()
             .finalizing_drops
-            .contains(&SlotId(1)),
+            .contains_key(&SlotId(1)),
         "the admission seal stays after a successful finalization",
     );
 
@@ -52,7 +55,8 @@ fn finalize_drop_rejects_a_live_generation() {
     let k = key();
     assert!(registry.activate_connection_epoch(&k, SlotId(1), 7));
 
-    let outcome = registry.finalize_drop(&k, SlotId(1), None, || ForwardGateReading::Count(42));
+    let outcome =
+        registry.finalize_drop(&k, SlotId(1), None, true, || ForwardGateReading::Count(42));
     assert_eq!(outcome, FinalizeOutcome::RejectedLive);
     assert!(
         !registry
@@ -60,7 +64,7 @@ fn finalize_drop_rejects_a_live_generation() {
             .get(&k)
             .unwrap()
             .finalizing_drops
-            .contains(&SlotId(1)),
+            .contains_key(&SlotId(1)),
         "a rejected finalization seals nothing",
     );
 }
@@ -80,7 +84,7 @@ fn finalize_drop_without_a_cursor_fails_closed_and_lifts_the_seal() {
     );
 
     assert_eq!(
-        registry.finalize_drop(&k, SlotId(1), None, || ForwardGateReading::Unsound),
+        registry.finalize_drop(&k, SlotId(1), None, true, || ForwardGateReading::Unsound),
         FinalizeOutcome::RejectedNoCursor,
     );
     assert!(
@@ -89,14 +93,15 @@ fn finalize_drop_without_a_cursor_fails_closed_and_lifts_the_seal() {
             .get(&k)
             .unwrap()
             .finalizing_drops
-            .contains(&SlotId(1)),
+            .contains_key(&SlotId(1)),
         "a failed finalization lifts the seal",
     );
     // A retry with a cursor succeeds.
     assert_eq!(
-        registry.finalize_drop(&k, SlotId(1), None, || ForwardGateReading::Count(7)),
+        registry.finalize_drop(&k, SlotId(1), None, true, || ForwardGateReading::Count(7)),
         FinalizeOutcome::Finalized {
-            final_turn_count: 7
+            final_turn_count: 7,
+            forwarded_above_count: Vec::new(),
         },
     );
 }
@@ -113,15 +118,16 @@ fn finalize_drop_is_idempotent_after_the_decide() {
         DepartureStamps::default(),
         LEAVE_REASON_DROPPED,
     );
-    let _ = registry.finalize_drop(&k, SlotId(1), None, || ForwardGateReading::Count(42));
+    let _ = registry.finalize_drop(&k, SlotId(1), None, true, || ForwardGateReading::Count(42));
     let _ = registry
         .decide_leave(&k, SlotId(1), LEAVE_REASON_DROPPED)
         .expect("decides");
 
     assert_eq!(
-        registry.finalize_drop(&k, SlotId(1), None, || ForwardGateReading::Count(999)),
+        registry.finalize_drop(&k, SlotId(1), None, true, || ForwardGateReading::Count(999)),
         FinalizeOutcome::Finalized {
-            final_turn_count: 42
+            final_turn_count: 42,
+            forwarded_above_count: Vec::new(),
         },
         "the decided directive's count answers a replayed request",
     );
@@ -206,7 +212,7 @@ fn a_finalized_count_survives_a_resumed_session() {
         DepartureStamps::default(),
         LEAVE_REASON_DROPPED,
     );
-    let _ = registry.finalize_drop(&k, SlotId(1), None, || ForwardGateReading::Count(42));
+    let _ = registry.finalize_drop(&k, SlotId(1), None, true, || ForwardGateReading::Count(42));
 
     let leave = registry
         .decide_leave(&k, SlotId(1), LEAVE_REASON_DROPPED)
@@ -238,15 +244,16 @@ fn finalize_refuses_a_home_gained_by_a_rehome() {
     let stamps = framed(40);
     registry.record_departure(&k, SlotId(1), stamps.clone(), LEAVE_REASON_DROPPED);
     assert_eq!(
-        registry.finalize_drop(&k, SlotId(1), None, || ForwardGateReading::Count(42)),
+        registry.finalize_drop(&k, SlotId(1), None, true, || ForwardGateReading::Count(42)),
         FinalizeOutcome::RejectedNoCursor,
         "a rehome-gained home never seals a count, cursor or not",
     );
     registry.record_departure(&k, SlotId(0), stamps, LEAVE_REASON_DROPPED);
     assert_eq!(
-        registry.finalize_drop(&k, SlotId(0), None, || ForwardGateReading::Count(7)),
+        registry.finalize_drop(&k, SlotId(0), None, true, || ForwardGateReading::Count(7)),
         FinalizeOutcome::Finalized {
-            final_turn_count: 7
+            final_turn_count: 7,
+            forwarded_above_count: Vec::new(),
         },
         "the continuously-held home still finalizes after the rehome",
     );
@@ -272,7 +279,7 @@ fn finalize_refuses_every_home_of_a_resumed_created_maker() {
     );
     registry.record_departure(&k, SlotId(1), framed(40), LEAVE_REASON_DROPPED);
     assert_eq!(
-        registry.finalize_drop(&k, SlotId(1), None, || ForwardGateReading::Count(42)),
+        registry.finalize_drop(&k, SlotId(1), None, true, || ForwardGateReading::Count(42)),
         FinalizeOutcome::RejectedNoCursor,
     );
 }
@@ -294,19 +301,24 @@ fn finalize_rejects_a_request_naming_a_stale_generation() {
         Some(7)
     ));
     assert_eq!(
-        registry.finalize_drop(&k, SlotId(1), None, || ForwardGateReading::Count(42)),
+        registry.finalize_drop(&k, SlotId(1), None, true, || ForwardGateReading::Count(42)),
         FinalizeOutcome::RejectedLive,
         "an epoch-less request against an epoch-recorded departure is stale",
     );
     assert_eq!(
-        registry.finalize_drop(&k, SlotId(1), Some(3), || ForwardGateReading::Count(42)),
+        registry.finalize_drop(&k, SlotId(1), Some(3), true, || ForwardGateReading::Count(
+            42
+        )),
         FinalizeOutcome::RejectedLive,
         "a request naming an older generation is stale",
     );
     assert_eq!(
-        registry.finalize_drop(&k, SlotId(1), Some(7), || ForwardGateReading::Count(42)),
+        registry.finalize_drop(&k, SlotId(1), Some(7), true, || ForwardGateReading::Count(
+            42
+        )),
         FinalizeOutcome::Finalized {
-            final_turn_count: 42
+            final_turn_count: 42,
+            forwarded_above_count: Vec::new(),
         },
     );
 }
@@ -333,7 +345,7 @@ fn finalize_refuses_a_pre_frame_drop_without_sealing() {
         LEAVE_REASON_DROPPED,
     );
     assert_eq!(
-        registry.finalize_drop(&k, SlotId(1), None, || ForwardGateReading::Count(3)),
+        registry.finalize_drop(&k, SlotId(1), None, true, || ForwardGateReading::Count(3)),
         FinalizeOutcome::RejectedNoCursor,
     );
     assert!(
@@ -342,7 +354,7 @@ fn finalize_refuses_a_pre_frame_drop_without_sealing() {
             .get(&k)
             .unwrap()
             .finalizing_drops
-            .contains(&SlotId(1)),
+            .contains_key(&SlotId(1)),
         "a pre-frame refusal leaves no seal behind",
     );
 }
@@ -354,7 +366,7 @@ fn sealed(registry: &DecisionMakers, k: &SessionKey, slot: SlotId) -> bool {
         .get(k)
         .unwrap()
         .finalizing_drops
-        .contains(&slot)
+        .contains_key(&slot)
 }
 
 /// A slot that departed before its first turn, after another slot's game loop
@@ -376,11 +388,12 @@ fn finalize_seals_zero_for_a_slot_that_never_forwarded_once_a_loop_runs() {
     );
 
     assert_eq!(
-        registry.finalize_drop(&k, SlotId(1), None, || {
+        registry.finalize_drop(&k, SlotId(1), None, true, || {
             ForwardGateReading::NeverForwarded
         }),
         FinalizeOutcome::Finalized {
-            final_turn_count: 0
+            final_turn_count: 0,
+            forwarded_above_count: Vec::new(),
         },
     );
     assert!(sealed(&registry, &k, SlotId(1)));
@@ -417,7 +430,7 @@ fn an_empty_forward_gate_is_no_count_without_first_hand_proof() {
         LEAVE_REASON_DROPPED,
     );
     assert_eq!(
-        registry.finalize_drop(&k, SlotId(1), None, never),
+        registry.finalize_drop(&k, SlotId(1), None, true, never),
         FinalizeOutcome::RejectedNoCursor,
         "a slot the home recorded forwarding has no zero count",
     );
@@ -429,7 +442,7 @@ fn an_empty_forward_gate_is_no_count_without_first_hand_proof() {
     registry.note_peer_slot_started(&k, SlotId(0));
     registry.record_departure(&k, SlotId(1), framed(40), LEAVE_REASON_DROPPED);
     assert_eq!(
-        registry.finalize_drop(&k, SlotId(1), None, never),
+        registry.finalize_drop(&k, SlotId(1), None, true, never),
         FinalizeOutcome::RejectedNoCursor,
         "a slot with framed history has no zero count",
     );
@@ -445,7 +458,7 @@ fn an_empty_forward_gate_is_no_count_without_first_hand_proof() {
         LEAVE_REASON_DROPPED,
     );
     assert_eq!(
-        registry.finalize_drop(&k, SlotId(1), None, never),
+        registry.finalize_drop(&k, SlotId(1), None, true, never),
         FinalizeOutcome::RejectedNoCursor,
         "an empty gate off the slot's home is no count",
     );
@@ -460,7 +473,7 @@ fn an_empty_forward_gate_is_no_count_without_first_hand_proof() {
         LEAVE_REASON_DROPPED,
     );
     assert_eq!(
-        registry.finalize_drop(&k, SlotId(1), None, || ForwardGateReading::Unsound),
+        registry.finalize_drop(&k, SlotId(1), None, true, || ForwardGateReading::Unsound),
         FinalizeOutcome::RejectedNoCursor,
     );
 }
@@ -489,7 +502,7 @@ fn a_rehome_gained_home_never_seals_zero() {
         LEAVE_REASON_DROPPED,
     );
     assert_eq!(
-        registry.finalize_drop(&k, SlotId(1), None, || {
+        registry.finalize_drop(&k, SlotId(1), None, true, || {
             ForwardGateReading::NeverForwarded
         }),
         FinalizeOutcome::RejectedNoCursor,
@@ -510,7 +523,7 @@ fn a_never_forwarded_slot_before_any_loop_runs_is_refused_without_sealing() {
         LEAVE_REASON_DROPPED,
     );
     assert_eq!(
-        registry.finalize_drop(&k, SlotId(1), None, || {
+        registry.finalize_drop(&k, SlotId(1), None, true, || {
             ForwardGateReading::NeverForwarded
         }),
         FinalizeOutcome::RejectedNoCursor,
@@ -573,11 +586,14 @@ fn a_counted_leave_stays_schedulable_after_the_last_framed_slot_departs() {
         LEAVE_REASON_DROPPED,
         Some(1),
     ));
-    assert_eq!(maker.seal_for_finalize(SlotId(0), Some(1)), Ok(()));
+    let attempt = maker
+        .seal_for_finalize(SlotId(0), Some(1))
+        .expect("the seal is installed");
     assert_eq!(
-        maker.finish_finalize(SlotId(0), ForwardGateReading::Count(5)),
+        maker.finish_finalize(SlotId(0), attempt, ForwardGateReading::Count(5), true),
         FinalizeOutcome::Finalized {
-            final_turn_count: 5
+            final_turn_count: 5,
+            forwarded_above_count: Vec::new(),
         },
     );
     assert!(maker.counted_leave_schedulable(SlotId(0)));
@@ -608,24 +624,149 @@ fn a_repeat_finalization_answers_from_the_sealed_record() {
     assert!(
         maker.record_departure_for_epoch(SlotId(0), framed(40), LEAVE_REASON_DROPPED, Some(1),)
     );
-    assert_eq!(maker.seal_for_finalize(SlotId(0), Some(1)), Ok(()));
+    let attempt = maker
+        .seal_for_finalize(SlotId(0), Some(1))
+        .expect("the seal is installed");
     assert_eq!(
-        maker.finish_finalize(SlotId(0), ForwardGateReading::Count(5)),
+        maker.finish_finalize(SlotId(0), attempt, ForwardGateReading::Count(5), true),
         FinalizeOutcome::Finalized {
-            final_turn_count: 5
+            final_turn_count: 5,
+            forwarded_above_count: Vec::new(),
         },
     );
 
     assert_eq!(
         maker.seal_for_finalize(SlotId(0), Some(1)),
         Err(FinalizeOutcome::Finalized {
-            final_turn_count: 5
+            final_turn_count: 5,
+            forwarded_above_count: Vec::new(),
         }),
         "the repeat answers with the sealed count",
     );
     assert!(
-        maker.finalizing_drops.contains(&SlotId(0)),
+        maker.finalizing_drops.contains_key(&SlotId(0)),
         "the seal over a sealed count stays standing",
     );
     assert_eq!(maker.departures[&SlotId(0)].final_turn_count, Some(5));
+}
+
+/// A maker homing slot 0 since the session began, whose slot 0 played and then
+/// dropped under generation 1, sealed for finalization, with the claim on that
+/// seal.
+fn sealed_for_finalize() -> (DecisionMaker, FinalizeAttempt) {
+    let mut maker = maker();
+    maker.set_homed_slots([SlotId(0)].into());
+    maker.latch_finalized_drops(true);
+    assert!(maker.activate_connection_epoch(SlotId(0), 1, Instant::now()));
+    maker.observe_frame(SlotId(0), GameFrameCount(40));
+    assert!(
+        maker.record_departure_for_epoch(SlotId(0), framed(40), LEAVE_REASON_DROPPED, Some(1),)
+    );
+    let attempt = maker
+        .seal_for_finalize(SlotId(0), Some(1))
+        .expect("the seal is installed");
+    (maker, attempt)
+}
+
+/// A home's receipts above a gap at seqs 6-7 and 9, as runs.
+fn receipts_above_five() -> Vec<SeqRun> {
+    vec![SeqRun { first: 6, last: 7 }, SeqRun { first: 9, last: 9 }]
+}
+
+/// A gate holding receipts above a gap seals its prefix count for a requester
+/// that accepts a gapped count, keeps the seal, and records exactly those
+/// receipts with it.
+#[test]
+fn an_accepted_gapped_reading_seals_the_prefix_count_and_its_receipts() {
+    let (mut maker, attempt) = sealed_for_finalize();
+    assert_eq!(
+        maker.finish_finalize(
+            SlotId(0),
+            attempt,
+            ForwardGateReading::Gapped {
+                count: 5,
+                above: receipts_above_five(),
+            },
+            true,
+        ),
+        FinalizeOutcome::Finalized {
+            final_turn_count: 5,
+            forwarded_above_count: receipts_above_five(),
+        },
+    );
+    assert!(
+        maker.finalizing_drops.contains_key(&SlotId(0)),
+        "the seal stays standing",
+    );
+    let departure = &maker.departures[&SlotId(0)];
+    assert_eq!(departure.final_turn_count, Some(5));
+    assert!(departure.finalized);
+    assert_eq!(departure.sealed_above_count, receipts_above_five());
+}
+
+/// The same reading for a requester that cannot act on a gapped count is
+/// refused exactly as an unsound one: no count, and the seal lifted.
+#[test]
+fn a_gapped_reading_for_a_requester_that_cannot_accept_it_lifts_the_seal() {
+    let (mut maker, attempt) = sealed_for_finalize();
+    assert_eq!(
+        maker.finish_finalize(
+            SlotId(0),
+            attempt,
+            ForwardGateReading::Gapped {
+                count: 5,
+                above: receipts_above_five(),
+            },
+            false,
+        ),
+        FinalizeOutcome::RejectedNoCursor,
+    );
+    assert!(
+        !maker.finalizing_drops.contains_key(&SlotId(0)),
+        "the seal is lifted for a reconnect",
+    );
+    let departure = &maker.departures[&SlotId(0)];
+    assert_eq!(departure.final_turn_count, None);
+    assert!(!departure.finalized);
+    assert!(departure.sealed_above_count.is_empty());
+}
+
+/// A repeat request after a gapped seal answers the sealed count and receipts
+/// from the record, whatever the repeat accepts, and so does one after the
+/// leave is decided.
+#[test]
+fn a_repeat_after_a_gapped_seal_answers_the_same_count_and_receipts() {
+    let (mut maker, attempt) = sealed_for_finalize();
+    let sealed = FinalizeOutcome::Finalized {
+        final_turn_count: 5,
+        forwarded_above_count: receipts_above_five(),
+    };
+    assert_eq!(
+        maker.finish_finalize(
+            SlotId(0),
+            attempt,
+            ForwardGateReading::Gapped {
+                count: 5,
+                above: receipts_above_five(),
+            },
+            true,
+        ),
+        sealed,
+    );
+
+    assert_eq!(
+        maker.seal_for_finalize(SlotId(0), Some(1)),
+        Err(sealed.clone())
+    );
+    assert!(maker.finalizing_drops.contains_key(&SlotId(0)));
+
+    let leave = maker
+        .decide_leave(SlotId(0), LEAVE_REASON_DROPPED)
+        .expect("the sealed count commits");
+    assert_eq!(leave.final_turn_count, Some(5));
+    assert_eq!(
+        maker.seal_for_finalize(SlotId(0), Some(1)),
+        Err(sealed),
+        "the decided leave answers with the recorded receipts",
+    );
 }

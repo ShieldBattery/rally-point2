@@ -34,6 +34,11 @@ pub(super) enum Release {
 /// the turns missed and this buffer (plus the link's dedup) absorbs any overlap
 /// the replay carries. The whole thing is preserved across a reconnect so turns
 /// received but not yet released aren't re-asked-for or lost.
+///
+/// A finalized leave's turn count relies on turns above a permanent gap never
+/// being released: a departed slot's turns past the count can reach this
+/// buffer, and only the hold at the missing turn keeps them from the game, so
+/// the gap hold must never gain a skip or a timeout.
 #[derive(Default)]
 pub(super) struct SlotReorder {
     /// Per peer slot, the lowest seq not yet handed to the game.

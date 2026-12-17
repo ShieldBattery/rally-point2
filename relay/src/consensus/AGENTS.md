@@ -18,7 +18,7 @@
   `slot_departed`/`has_departure`, `session_started`/`is_started`, `record_*`/`note_*`)
   the maker's spelling won, so one grep finds a concept everywhere.
   Files by concern: `authority` (descriptor sync + frames + the desync hook),
-  `buffer`, `clock` (a rollback session's clock and lead reports), `departure`, `eviction` (maker only), `homing`, `leave`, `phase`,
+  `buffer`, `clock` (a rollback session's clock and lead reports), `departure`, `eviction` (maker only), `finalize` (maker only; `finalize_drop` sits in the registry's `departure`), `homing`, `leave`, `phase`,
   `session_start`, `silence`, `state_hash`, `sync_coverage`; `registry/mod.rs` holds the type itself, the notice builders and
   the `log_*` helpers.
 - Policy lives on the maker, not the registry: the registry sequences lock, record
@@ -54,7 +54,9 @@
 - **Finalized drops are off** unless the session enables them; finalize seals the
   stamps and fails closed without a cursor. An empty forward gate is a count of
   zero, not a missing cursor, but only on a home that has been the slot's single
-  ingress all session (`home_forwarded_nothing`). Once any game loop runs, a
+  ingress all session (`home_forwarded_nothing`). One attempt at a time owns an
+  in-progress seal: a request overlapping another's cursor read is answered
+  `RejectedNoCursor` and leaves that seal alone; the repeating drop request re-asks. Once any game loop runs, a
   counted leave commits with no framed turn anywhere (apply frame 0): survivors
   stalled on a slot that never sent its pipe seeds have nothing to stamp.
 - **Silence eviction** names the slot that stopped *strictly* earliest, and blocks

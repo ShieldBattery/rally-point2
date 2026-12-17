@@ -37,6 +37,7 @@ fn the_home_answers_finalize_drop_with_the_sealed_count() {
         kind: Some(mesh_control_frame::Kind::FinalizeDrop(FinalizeDrop {
             slot: u32::from(FINALIZE_SUBJECT_SLOT),
             connection_epoch: None,
+            accepts_gapped_count: true,
         })),
     });
 
@@ -132,6 +133,57 @@ fn the_authority_ignores_a_stale_generation_finalize_result() {
             .session
             .drop_holds
             .is_pending(&fixture.key, SUBJECT)
+    );
+}
+
+/// The slot reconnects under a new generation after the authority matched a
+/// result to the departed one and before it decides. The decide finds the
+/// hold consumed and stands down with nothing stamped: no leave, and no
+/// departure recorded for the slot that is connected again.
+#[test]
+fn a_reconnect_landing_after_the_generation_check_leaves_nothing_decided() {
+    let fixture = finalize_fixture(
+        crate::consensus::Authority::SelfRelay,
+        &[0],
+        PeerDrop::Recorded(Some(7)),
+    );
+    fixture.mesh.session.decision_makers.observe_frame(
+        &fixture.key,
+        SlotId(0),
+        rally_point_proto::ids::GameFrameCount(40),
+    );
+    let (_reg, mut survivor) = fixture.survivor();
+
+    assert!(matches!(
+        fixture
+            .mesh
+            .session
+            .admit_reconnect(&fixture.key, SUBJECT, Some(8)),
+        crate::consensus::ReconnectAdmission::Admitted { reinstated: true }
+    ));
+    // The result's generation was matched against the departure before the
+    // reconnect landed, so the decide runs for generation 7.
+    routing::complete_finalized_drop(
+        &fixture.sessions,
+        &fixture.mesh,
+        &fixture.key,
+        SUBJECT,
+        Some(7),
+        5,
+        &[],
+    );
+
+    assert!(
+        survivor.try_recv_leave().is_none(),
+        "a decide that lost the hold decides nothing",
+    );
+    assert!(
+        !fixture
+            .mesh
+            .session
+            .decision_makers
+            .has_departure(&fixture.key, SUBJECT),
+        "no departure is recorded for the reconnected slot",
     );
 }
 
@@ -439,93 +491,4 @@ fn the_authority_refuses_a_count_below_a_receipt_above_a_gap() {
         .try_recv_leave()
         .expect("a count past every receipt completes");
     assert_eq!(leave.final_turn_count, Some(6));
-}
-
-/// A home whose own gate holds one of the slot's turns above a gap refuses to
-/// seal: the authority would refuse any count below that receipt, and a seal
-/// would only lock out the reconnect whose resend could fill the gap.
-#[test]
-fn the_home_refuses_to_seal_over_its_own_sparse_receipts() {
-    let fixture = finalize_fixture(
-        crate::consensus::Authority::Peer,
-        &[FINALIZE_SUBJECT_SLOT],
-        PeerDrop::Untouched,
-    );
-    fixture
-        .mesh
-        .session
-        .decision_makers
-        .note_peer_slot_started(&fixture.key, SlotId(0));
-    fixture.mesh.session.decision_makers.record_departure(
-        &fixture.key,
-        SUBJECT,
-        crate::consensus::DepartureStamps::default(),
-        crate::consensus::LEAVE_REASON_DROPPED,
-    );
-    for seq in [0, 1, 2, 5] {
-        let _ = mark_seen(&fixture.mesh.seen, &fixture.key, SUBJECT, seq);
-    }
-    let (_echo_fwd_rx, mut ctl_rx) = register_link_channels(&fixture.mesh.links, &fixture.key);
-
-    fixture.dispatch(finalize_request(&fixture));
-    assert_eq!(
-        home_answer(&mut ctl_rx),
-        (FINALIZE_OUTCOME_REJECTED_NO_CURSOR, None),
-    );
-    assert!(
-        matches!(
-            fixture
-                .mesh
-                .session
-                .decision_makers
-                .resolve_reconnect(&fixture.key, SUBJECT, None, true, || {})
-                .admission,
-            crate::consensus::ReconnectAdmission::Admitted { .. }
-        ),
-        "no seal is left behind to refuse the slot's reconnect",
-    );
-}
-
-/// The authority's `FinalizeDrop` for the subject slot, epoch-less.
-fn finalize_request(fixture: &FinalizeFixture) -> MeshControlFrame {
-    MeshControlFrame {
-        session: fixture.key.session.0,
-        kind: Some(mesh_control_frame::Kind::FinalizeDrop(FinalizeDrop {
-            slot: u32::from(FINALIZE_SUBJECT_SLOT),
-            connection_epoch: None,
-        })),
-    }
-}
-
-/// The outcome and count of the `FinalizeDropResult` the home broadcast.
-fn home_answer(
-    ctl_rx: &mut tokio::sync::mpsc::UnboundedReceiver<MeshControlFrame>,
-) -> (u32, Option<u64>) {
-    match ctl_rx
-        .try_recv()
-        .expect("the home broadcast its answer")
-        .kind
-    {
-        Some(mesh_control_frame::Kind::FinalizeDropResult(result)) => {
-            assert_eq!(result.slot, u32::from(FINALIZE_SUBJECT_SLOT));
-            (result.outcome, result.final_turn_count)
-        }
-        other => panic!("expected a FinalizeDropResult, got {other:?}"),
-    }
-}
-
-/// The home's FINALIZED answer for the subject slot: sealed at `count`, under
-/// connection generation `epoch`.
-fn finalized_result(fixture: &FinalizeFixture, epoch: Option<u64>, count: u64) -> MeshControlFrame {
-    MeshControlFrame {
-        session: fixture.key.session.0,
-        kind: Some(mesh_control_frame::Kind::FinalizeDropResult(
-            FinalizeDropResult {
-                slot: u32::from(FINALIZE_SUBJECT_SLOT),
-                connection_epoch: epoch,
-                outcome: FINALIZE_OUTCOME_FINALIZED,
-                final_turn_count: Some(count),
-            },
-        )),
-    }
 }

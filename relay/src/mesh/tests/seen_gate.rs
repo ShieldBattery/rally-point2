@@ -334,25 +334,28 @@ fn slot_receipts_report_the_prefix_and_the_sparse_ahead_even_collapsed() {
     );
 }
 
-/// The finalization reading is stricter than [`forwarded_count`]: any receipt
-/// above a gap makes it unsound, and the highest receipt, sparse or not, is
-/// what the authority's staleness check compares against.
+/// The finalization reading is stricter than [`forwarded_count`]: receipts
+/// above a gap make it `Gapped`, carrying the prefix count (0 when seq 0 is
+/// missing) and the receipts as maximal runs, and a gap-free set is a plain
+/// count.
 #[test]
-fn the_finalization_reading_refuses_sparse_receipts_and_reports_the_highest() {
+fn the_finalization_reading_reports_a_gapped_prefix_and_its_receipts_as_runs() {
     let registries = new_seen_registries();
     let key = control_key();
     assert_eq!(
         forward_gate_reading(&registries, &key, SlotId(0)),
         crate::consensus::ForwardGateReading::NeverForwarded,
     );
-    assert_eq!(highest_forwarded_seq(&registries, &key, SlotId(0)), None);
 
     let _ = mark_seen(&registries, &key, SlotId(0), 1);
     assert_eq!(
         forward_gate_reading(&registries, &key, SlotId(0)),
-        crate::consensus::ForwardGateReading::Unsound,
+        crate::consensus::ForwardGateReading::Gapped {
+            count: 0,
+            above: vec![run(1, 1)],
+        },
+        "no prefix at all is a count of 0 below the receipt",
     );
-    assert_eq!(highest_forwarded_seq(&registries, &key, SlotId(0)), Some(1));
 
     for seq in [0, 2] {
         let _ = mark_seen(&registries, &key, SlotId(0), seq);
@@ -361,13 +364,179 @@ fn the_finalization_reading_refuses_sparse_receipts_and_reports_the_highest() {
         forward_gate_reading(&registries, &key, SlotId(0)),
         crate::consensus::ForwardGateReading::Count(3),
     );
-    assert_eq!(highest_forwarded_seq(&registries, &key, SlotId(0)), Some(2));
 
-    let _ = mark_seen(&registries, &key, SlotId(0), 5);
+    for seq in [5, 7, 6, 9] {
+        let _ = mark_seen(&registries, &key, SlotId(0), seq);
+    }
     assert_eq!(forwarded_count(&registries, &key, SlotId(0)), Some(3));
+    assert_eq!(
+        forward_gate_reading(&registries, &key, SlotId(0)),
+        crate::consensus::ForwardGateReading::Gapped {
+            count: 3,
+            above: vec![run(5, 7), run(9, 9)],
+        },
+        "adjacent receipts merge into one run",
+    );
+}
+
+/// A gate whose receipts above the gap form more runs than a result may carry
+/// has no count to answer with; one run fewer is still a gapped count.
+#[test]
+fn the_finalization_reading_refuses_receipts_in_more_runs_than_the_cap() {
+    let registries = new_seen_registries();
+    let key = control_key();
+    // Every other seq from 2 up: each receipt is a run of its own.
+    let mut isolated = (1..).map(|n: u64| 2 * n);
+    for seq in isolated.by_ref().take(crate::consensus::MAX_FORWARDED_RUNS) {
+        let _ = mark_seen(&registries, &key, SlotId(0), seq);
+    }
+    match forward_gate_reading(&registries, &key, SlotId(0)) {
+        crate::consensus::ForwardGateReading::Gapped { count, above } => {
+            assert_eq!(count, 0);
+            assert_eq!(above.len(), crate::consensus::MAX_FORWARDED_RUNS);
+        }
+        other => panic!("expected a gapped reading at the cap, got {other:?}"),
+    }
+
+    let past_cap = isolated.next().unwrap();
+    let _ = mark_seen(&registries, &key, SlotId(0), past_cap);
     assert_eq!(
         forward_gate_reading(&registries, &key, SlotId(0)),
         crate::consensus::ForwardGateReading::Unsound,
     );
-    assert_eq!(highest_forwarded_seq(&registries, &key, SlotId(0)), Some(5));
+}
+
+/// A prefix the sparse cap collapsed over a gap no longer counts only turns
+/// that were really forwarded, so it is unsound for a finalization whether or
+/// not receipts sit above it.
+#[test]
+fn the_finalization_reading_refuses_a_collapsed_prefix() {
+    let registries = new_seen_registries();
+    let key = control_key();
+    for seq in (2..).step_by(2).take(SPARSE_SEEN_CAP + 10) {
+        let _ = mark_seen(&registries, &key, SlotId(0), seq);
+    }
+    assert!(
+        registries.lock()[&key].slots[&SlotId(0)].prefix_collapsed,
+        "the flood collapsed the prefix",
+    );
+    assert_eq!(
+        forward_gate_reading(&registries, &key, SlotId(0)),
+        crate::consensus::ForwardGateReading::Unsound,
+    );
+}
+
+/// The inclusive run of seqs `first..=last`.
+fn run(first: u64, last: u64) -> crate::consensus::SeqRun {
+    crate::consensus::SeqRun { first, last }
+}
+
+/// A gate holding exactly `receipts` of slot 0's turns.
+fn gate_holding(receipts: &[u64]) -> SeenRegistries {
+    let registries = new_seen_registries();
+    for &seq in receipts {
+        let _ = mark_seen(&registries, &control_key(), SlotId(0), seq);
+    }
+    registries
+}
+
+/// What `gate_holding(receipts)` holds at or past `count` that `home_above`
+/// does not cover, as the lowest such seq.
+fn stale_in(receipts: &[u64], count: u64, home_above: &[crate::consensus::SeqRun]) -> Option<u64> {
+    stale_receipt(
+        &gate_holding(receipts),
+        &control_key(),
+        SlotId(0),
+        count,
+        home_above,
+    )
+}
+
+/// The home sealed 0-2 below its receipt of 6. A receipt of 5 here is one the
+/// home never recorded, though it sits between the count and the home's
+/// highest, so it entered elsewhere and the count is stale.
+#[test]
+fn a_receipt_inside_the_homes_span_that_the_home_never_recorded_is_stale() {
+    assert_eq!(stale_in(&[0, 1, 2, 5, 6], 3, &[run(6, 6)]), Some(5));
+}
+
+/// Receipts here that are exactly the ones the home recorded above its count
+/// are its own pre-seal forwards.
+#[test]
+fn receipts_the_home_recorded_above_its_count_are_not_stale() {
+    assert_eq!(stale_in(&[0, 1, 2, 6], 3, &[run(6, 6)]), None);
+    assert_eq!(
+        stale_in(&[0, 6], 3, &[run(6, 6)]),
+        None,
+        "this relay's own gap below the count is irrelevant",
+    );
+}
+
+/// The turn at the count never entered the mesh through the sealed home, so
+/// holding it is stale whether it sits in this gate's prefix or above a lower
+/// gap of its own, and whatever the home's runs say.
+#[test]
+fn holding_the_turn_at_the_count_is_stale() {
+    assert_eq!(
+        stale_in(&[0, 1, 2, 3, 6], 3, &[run(6, 6)]),
+        Some(3),
+        "a prefix reaching the count",
+    );
+    assert_eq!(
+        stale_in(&[0, 3, 6], 3, &[run(6, 6)]),
+        Some(3),
+        "a sparse receipt of the count above a lower gap",
+    );
+    assert_eq!(
+        stale_in(&[0, 1, 2, 3, 4, 5, 6], 3, &[run(4, 6)]),
+        Some(3),
+        "a prefix reaching past the count, all of it inside the home's runs but the count",
+    );
+}
+
+/// A receipt past every run the home recorded is stale.
+#[test]
+fn a_receipt_past_the_homes_runs_is_stale() {
+    assert_eq!(stale_in(&[0, 1, 2, 6, 7], 3, &[run(6, 6)]), Some(7));
+}
+
+/// A home that recorded 0-2, 5-6 and 9 answers two runs. Every receipt between
+/// or past them is stale; the ones inside them are not.
+#[test]
+fn receipts_between_the_homes_runs_are_stale() {
+    let home = gate_holding(&[0, 1, 2, 5, 6, 9]);
+    let above = vec![run(5, 6), run(9, 9)];
+    assert_eq!(
+        forward_gate_reading(&home, &control_key(), SlotId(0)),
+        crate::consensus::ForwardGateReading::Gapped {
+            count: 3,
+            above: above.clone(),
+        },
+    );
+
+    assert_eq!(stale_in(&[0, 1, 2, 5, 6, 9], 3, &above), None);
+    assert_eq!(stale_in(&[0, 1, 2, 9], 3, &above), None);
+    assert_eq!(stale_in(&[0, 1, 2, 5, 7, 9], 3, &above), Some(7));
+    assert_eq!(stale_in(&[0, 1, 2, 8], 3, &above), Some(8));
+    assert_eq!(stale_in(&[0, 1, 2, 5, 6, 9, 10], 3, &above), Some(10));
+}
+
+/// With no runs from the home, any receipt at or past the count is stale, in
+/// the prefix or above a gap, and the lowest one is reported.
+#[test]
+fn with_no_runs_any_receipt_at_or_past_the_count_is_stale() {
+    assert_eq!(stale_in(&[], 0, &[]), None);
+    assert_eq!(
+        stale_in(&[1], 0, &[]),
+        Some(1),
+        "a receipt above a gap is past a count of 0",
+    );
+    assert_eq!(stale_in(&[1], 2, &[]), None);
+    assert_eq!(stale_in(&[0, 1, 2, 5], 3, &[]), Some(5));
+    assert_eq!(stale_in(&[0, 1, 2, 5], 6, &[]), None);
+    assert_eq!(
+        stale_in(&[0, 1, 2, 5], 2, &[]),
+        Some(2),
+        "a prefix reaching the count is stale too",
+    );
 }

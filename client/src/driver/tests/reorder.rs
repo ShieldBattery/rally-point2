@@ -158,3 +158,42 @@ fn a_dropped_game_receiver_is_a_clean_stop() {
     reorder.observe(slot, slot_turn(slot, 0, 0xD0));
     assert!(matches!(reorder.release_into(&tx), Release::GameClosed));
 }
+
+/// A finalized leave whose count sits below turns of the departed slot that
+/// were forwarded above a permanent gap: the turn at the count never arrives,
+/// so the turns above it stay buffered and never reach the game, and the leave
+/// comes due once exactly the counted turns are consumed.
+#[test]
+fn a_counted_leave_comes_due_while_turns_above_the_gap_stay_buffered() {
+    let slot = SlotId(1);
+    let (mut reorder, tx, mut rx) = reorder();
+    // Seq 3 is lost for good; 4 and 5 reached this client before the slot's
+    // link died.
+    for seq in [0, 1, 2, 4, 5] {
+        reorder.observe(slot, slot_turn(slot, seq, seq as u8));
+    }
+    assert!(matches!(reorder.release_into(&tx), Release::Delivered));
+    let consumed = drained(&mut rx).len() as u64;
+    assert_eq!(consumed, 3, "only the gap-free run reaches the game");
+
+    let mut leaves = crate::LeaveTracker::new();
+    leaves.observe(&LeaveDirective {
+        finalized: true,
+        slot: u32::from(slot.0),
+        reason: 0x40,
+        apply_at_frame: u32::MAX,
+        leave_seq: 1,
+        final_turn_count: Some(3),
+    });
+    assert!(
+        leaves.take_due(0, |_| consumed - 1).is_empty(),
+        "not due before the counted turns are consumed",
+    );
+    assert_eq!(leaves.take_due(0, |_| consumed), vec![(slot, 0x40)]);
+
+    // However long the hold lasts, nothing above the gap is released.
+    assert!(matches!(reorder.release_into(&tx), Release::Delivered));
+    assert!(drained(&mut rx).is_empty());
+    assert_eq!(reorder.buffered(slot), 2);
+    assert_eq!(reorder.next_needed(slot), 3);
+}

@@ -318,6 +318,33 @@ impl DropHolds {
         value
     }
 
+    /// Claims the hold on `(key, slot)` for a decide that must first commit
+    /// something of its own: with a hold pending, runs `commit` while the hold
+    /// map stays locked and removes the hold only if it returns `true`. Returns
+    /// whether the hold was claimed; `commit` does not run when none is pending.
+    ///
+    /// A reconnect resolves under this same lock
+    /// ([`resolve_reconnect`](Self::resolve_reconnect)), so it lands wholly
+    /// before this call, which then finds no hold and commits nothing, or
+    /// wholly after it, and finds the hold already claimed. `commit` may take
+    /// the decision-maker lock, in the `holds -> decision-maker` order every
+    /// combined transition uses, and must not call back into this registry.
+    #[must_use]
+    pub(crate) fn claim_with(
+        &self,
+        key: &SessionKey,
+        slot: SlotId,
+        commit: impl FnOnce() -> bool,
+    ) -> bool {
+        let map_key = (key.clone(), slot);
+        let mut holds = self.holds.lock();
+        if !holds.contains_key(&map_key) || !commit() {
+            return false;
+        }
+        holds.remove(&map_key);
+        true
+    }
+
     /// Releases the hold on `(key, slot)`, if one is pending, and reports whether
     /// it found one to release. Called when a clean-leave intent supersedes a
     /// drop (where the boolean is informational only — a clean leave decides

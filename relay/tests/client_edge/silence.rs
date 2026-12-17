@@ -1,7 +1,8 @@
 //! The silence watch over real links: a client whose game stopped while its
 //! network stack still answers is evicted and refused its re-dials, while a
 //! client whose whole network path died is left to the transport's idle
-//! timeout, so it can come back while the survivors still hold its drop.
+//! timeout, so it can come back while the survivors still hold its drop. An
+//! evicted slot's drop is still decided by its survivors' request.
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -16,20 +17,24 @@ use rally_point_proto::control::{BufferBounds, TenantId};
 use rally_point_proto::ids::{SessionId, SlotId};
 use rally_point_relay::consensus::{Authority, MakerSync};
 use rally_point_relay::key::SessionKey;
+use rally_point_relay::mesh::MeshState;
 use rally_point_relay::observability::flight_recorder::FlightEvent;
 use rally_point_relay::routing::run_silence_watch;
+use rally_point_relay::session::{SessionState, Tunables};
 use rally_point_transport::Link;
-use rally_point_transport::control::send_control_game_started;
-use rally_point_transport::noq::{ConnectionError, VarInt};
+use rally_point_transport::control::{
+    ControlInbound, send_control_game_started, send_control_request_drop, spawn_control_reader,
+};
+use rally_point_transport::noq::{self, ConnectionError, VarInt};
 
 /// Short enough that a test spends its time on the transport's own clocks,
 /// not on the verdict.
 const WINDOW: Duration = Duration::from_millis(300);
 const INTERVAL: Duration = Duration::from_millis(50);
 
-/// The turns slot 1 sends before its game stops. Slot 0 sends more after, so
-/// slot 1 is the strictly earliest stopper.
-const SLOT1_TURNS: u64 = 3;
+/// The seqs of the turns slot 1 sends before its game stops. Slot 0 sends more
+/// after, so slot 1 is the strictly earliest stopper.
+const SLOT1_SEQS: [u64; 3] = [0, 1, 2];
 const SLOT0_TURNS: u64 = 5;
 
 /// A UDP proxy between one client and `server` that drops every packet in both
@@ -81,18 +86,28 @@ async fn blackhole_proxy(server: SocketAddr) -> (SocketAddr, Arc<AtomicBool>) {
 /// A two-slot session homed on one relay that is its authority, with the
 /// silence watch running.
 fn relay_for(session: SessionId) -> (TestRelay, SessionKey, Tenant) {
+    relay_with(session, MeshState::default(), false)
+}
+
+/// [`relay_for`] over `mesh`, its session running the drop-finalization
+/// handshake when `finalized_drops` is set.
+fn relay_with(
+    session: SessionId,
+    mesh: MeshState,
+    finalized_drops: bool,
+) -> (TestRelay, SessionKey, Tenant) {
     let tenant = make_default_tenant();
     let key = SessionKey {
         tenant: TenantId(TENANT.to_owned()),
         session,
     };
-    let mesh = rally_point_relay::mesh::MeshState::default();
     let makers = mesh.session.decision_makers.clone();
     let _ = makers.sync_maker(
         &key,
         MakerSync {
             expected_slots: [SlotId(0), SlotId(1)].into(),
             homed_slots: [SlotId(0), SlotId(1)].into(),
+            finalized_drops,
             ..MakerSync::new(BufferBounds::new(0, 20).unwrap(), Authority::SelfRelay)
         },
     );
@@ -119,23 +134,26 @@ fn events(relay: &TestRelay, key: &SessionKey) -> Vec<FlightEvent> {
 }
 
 /// Both slots report their game loops running, then play until slot 1's game
-/// stops: slot 0 receives every turn slot 1 sent, and then sends more of its
-/// own that slot 1 never answers. `before_slot0_turns` runs between the two,
-/// for a test that cuts slot 1's path there.
+/// stops: slot 0 receives every turn slot 1 sent (`slot1_seqs`), and then sends
+/// more of its own that slot 1 never answers. `before_slot0_turns` runs between
+/// the two, for a test that cuts slot 1's path there. Returns slot 0's control
+/// stream, which the caller must keep: the relay reads a closed control stream
+/// as the client leaving.
 async fn play_until_slot1_stops(
     relay: &TestRelay,
     key: &SessionKey,
     slot0: &mut Link,
     slot1: &mut Link,
+    slot1_seqs: &[u64],
     before_slot0_turns: impl FnOnce(),
-) {
-    for link in [&*slot0, &*slot1] {
-        let (mut control, _recv) = link.connection().open_bi().await.unwrap();
-        send_control_game_started(&mut control).await.unwrap();
-        // The stream stays open for the rest of the test: the relay reads a
-        // closed control stream as the client leaving.
-        std::mem::forget((control, _recv));
-    }
+) -> noq::SendStream {
+    let (mut slot0_control, slot0_recv) = slot0.connection().open_bi().await.unwrap();
+    send_control_game_started(&mut slot0_control).await.unwrap();
+    std::mem::forget(slot0_recv);
+    let (mut control, recv) = slot1.connection().open_bi().await.unwrap();
+    send_control_game_started(&mut control).await.unwrap();
+    // The stream stays open for the rest of the test.
+    std::mem::forget((control, recv));
     wait_until("the relay never recorded both game loops running", || {
         let events = events(relay, key);
         [0, 1]
@@ -144,18 +162,18 @@ async fn play_until_slot1_stops(
     })
     .await;
 
-    for seq in 0..SLOT1_TURNS {
+    for &seq in slot1_seqs {
         slot1
             .send(Some(build_turn(1, seq, Some(10 + seq as u32))))
             .unwrap();
     }
     let mut received = 0;
-    while received < SLOT1_TURNS {
+    while received < slot1_seqs.len() {
         let got = tokio::time::timeout(Duration::from_secs(5), slot0.recv())
             .await
             .expect("slot 1's turns reach slot 0")
             .expect("slot 0's link stays up");
-        received += got.fresh.len() as u64;
+        received += got.fresh.len();
     }
     before_slot0_turns();
     for seq in 0..SLOT0_TURNS {
@@ -163,6 +181,7 @@ async fn play_until_slot1_stops(
             .send(Some(build_turn(0, seq, Some(10 + seq as u32))))
             .unwrap();
     }
+    slot0_control
 }
 
 #[tokio::test]
@@ -174,7 +193,8 @@ async fn a_slot_whose_game_stopped_behind_a_live_link_is_evicted_and_refused() {
     let mut slot1 = connect_slot(&endpoint, relay.addr, &tenant, session, SlotId(1)).await;
     wait_for_slots(&relay.sessions, &key, 2).await;
 
-    play_until_slot1_stops(&relay, &key, &mut slot0, &mut slot1, || {}).await;
+    let _slot0_control =
+        play_until_slot1_stops(&relay, &key, &mut slot0, &mut slot1, &SLOT1_SEQS, || {}).await;
 
     // Slot 1's network stack keeps running: its keepalives are the evidence. The
     // wait allows one keepalive interval past the naming and some slack, and
@@ -252,10 +272,11 @@ async fn a_slot_whose_network_path_died_can_come_back_while_its_drop_is_held() {
     let mut slot1 = connect_slot(&endpoint, proxy, &tenant, session, SlotId(1)).await;
     wait_for_slots(&relay.sessions, &key, 2).await;
 
-    play_until_slot1_stops(&relay, &key, &mut slot0, &mut slot1, || {
-        dead.store(true, Ordering::Relaxed)
-    })
-    .await;
+    let _slot0_control =
+        play_until_slot1_stops(&relay, &key, &mut slot0, &mut slot1, &SLOT1_SEQS, || {
+            dead.store(true, Ordering::Relaxed)
+        })
+        .await;
 
     wait_until("the watch never named the slot whose path died", || {
         events(&relay, &key)
@@ -295,6 +316,73 @@ async fn a_slot_whose_network_path_died_can_come_back_while_its_drop_is_held() {
     assert!(
         !makers.has_departure(&key, SlotId(1)),
         "the re-dial reinstated the slot",
+    );
+    assert!(!drop_holds.is_pending(&key, SlotId(1)));
+}
+
+/// A slot evicted for silence after its link lost a turn for good, with later
+/// turns already forwarded above the hole: once the drop unlocks, the
+/// survivor's request seals the gap-free count and the survivor gets a leave
+/// it can reach, rather than a drop no request can ever decide.
+#[tokio::test]
+async fn an_evicted_slot_with_a_hole_is_dropped_at_its_gap_free_count() {
+    let session = SessionId(362);
+    let mesh = MeshState::new(SessionState::with_tunables(Tunables {
+        drop_unlock: Duration::from_millis(200),
+        ..Tunables::default()
+    }));
+    let (relay, key, tenant) = relay_with(session, mesh, true);
+    let makers = relay.mesh.session.decision_makers.clone();
+    let drop_holds = relay.mesh.session.drop_holds.clone();
+    let endpoint = client_endpoint(&relay.ca);
+    let mut slot0 = connect_slot(&endpoint, relay.addr, &tenant, session, SlotId(0)).await;
+    let mut slot1 = connect_slot(&endpoint, relay.addr, &tenant, session, SlotId(1)).await;
+    wait_for_slots(&relay.sessions, &key, 2).await;
+    let mut slot0_leaves = spawn_control_reader(slot0.connection().clone());
+
+    // Seq 3 never arrives; seq 4 is forwarded above the hole.
+    let mut slot0_control =
+        play_until_slot1_stops(&relay, &key, &mut slot0, &mut slot1, &[0, 1, 2, 4], || {}).await;
+
+    let reason = tokio::time::timeout(Duration::from_secs(8), slot1.connection().closed())
+        .await
+        .expect("the stalled slot's link is closed");
+    assert!(
+        matches!(
+            reason,
+            ConnectionError::ApplicationClosed(ref close)
+                if close.error_code == VarInt::from_u32(close_codes::SILENT_SLOT)
+        ),
+        "closed as a silent slot, got {reason:?}",
+    );
+    wait_until("the evicted slot's drop was never held", || {
+        makers.has_departure(&key, SlotId(1)) && drop_holds.is_pending(&key, SlotId(1))
+    })
+    .await;
+    wait_until(
+        "the evicted slot's drop never stood past the unlock floor",
+        || {
+            drop_holds
+                .held_for(&key, SlotId(1))
+                .is_some_and(|held| held >= drop_holds.unlock())
+        },
+    )
+    .await;
+
+    send_control_request_drop(&mut slot0_control, 1)
+        .await
+        .unwrap();
+    let leave = loop {
+        if let ControlInbound::Leave(leave) = recv_meaningful(&mut slot0_leaves).await {
+            break leave;
+        }
+    };
+    assert_eq!(leave.slot, 1);
+    assert!(leave.finalized);
+    assert_eq!(
+        leave.final_turn_count,
+        Some(3),
+        "the leave carries the count below the hole",
     );
     assert!(!drop_holds.is_pending(&key, SlotId(1)));
 }

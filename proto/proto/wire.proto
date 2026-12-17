@@ -579,8 +579,9 @@ message LeaveDirective {
   // applying the leave — the departed slot's home-authored gap-free
   // forwarded-turn count at the departure (the session-level forward gate's
   // prefix, never any one connection's receive state or a client-claimed resume
-  // anchor), past which the home forwards nothing (see
-  // `SlotDeparted.final_turn_count`). This, not `apply_at_frame`,
+  // anchor). No turn at or past it can ever be consumed: the turn at the count
+  // never entered the mesh, and clients release a slot's turns only as a
+  // gap-free run (see `SlotDeparted.final_turn_count`). This, not `apply_at_frame`,
   // is the synchronization point a client that understands it must use: turn
   // counts are relay-authored and client-verifiable (each client consumes the
   // identical forwarded set in per-slot order), so every client reaches the
@@ -1740,6 +1741,15 @@ message FinalizeDrop {
   // The departed connection generation the authority is finalizing, from its
   // departure record. Absent in legacy mode (no generation observed).
   optional fixed64 connection_epoch = 2;
+
+  // Set by an authority that can act on a count sitting below receipts the
+  // home holds above a gap: its staleness check then excuses exactly the
+  // receipts the home lists in `FinalizeDropResult.forwarded_above_count`. A
+  // home whose gate holds turns above a gap seals the gap-free count only when
+  // this is set, and otherwise answers REJECTED_NO_CURSOR. A home that
+  // predates the field ignores it and refuses any gate holding turns above a
+  // gap.
+  bool accepts_gapped_count = 3;
 }
 
 // The authority's order that a slot leave the game because its rollback state diverged — see the
@@ -1820,14 +1830,42 @@ message FinalizeDropResult {
   // What happened. 1 == FINALIZED: the generation is sealed terminal and
   // `final_turn_count` carries the gap-free forwarded count. 2 ==
   // REJECTED_LIVE: the slot has a live (reconnected) generation — the drop
-  // must not be decided. 3 == REJECTED_NO_CURSOR: the home holds no gap-free
-  // forwarded prefix for the slot (a collapsed sparse window, or a
-  // post-rehome home with no cursor continuity) — the drop stays undecided
-  // rather than falling back to frame scheduling. 0/unknown values are
-  // ignored.
+  // must not be decided. 3 == REJECTED_NO_CURSOR: the home holds no count it
+  // may seal for the slot (a collapsed sparse window, a post-rehome home
+  // with no cursor continuity, turns recorded above a gap when the request
+  // did not set `accepts_gapped_count`, or too many runs of them to list in
+  // `forwarded_above_count`) — the drop stays undecided rather than falling
+  // back to frame scheduling. 0/unknown values are ignored.
   uint32 outcome = 3;
 
   // The sealed gap-free forwarded-turn count, present exactly when `outcome`
-  // is FINALIZED.
+  // is FINALIZED. Turn `final_turn_count` itself never entered the mesh, and
+  // clients release a slot's turns to the game only as a gap-free run, so no
+  // turn at or past the count can ever reach a game.
   optional uint64 final_turn_count = 4;
+
+  // Every seq of the slot the home's forward gate recorded above the sealed
+  // count, as inclusive runs: non-empty exactly when `outcome` is FINALIZED
+  // and the gate holds receipts above a gap past the count. Runs are
+  // ascending, disjoint and maximal (no two adjacent), each with `first <=
+  // last`, the first starting strictly above `final_turn_count` (the home
+  // never holds the turn at the count), and there are at most 1024 of them.
+  // These receipts entered the mesh through the home before its seal and can
+  // never reach a game, so an authority holding them refuses nothing. A
+  // receipt at or past the count that no run covers entered through an
+  // ingress the seal does not cover, and proves the count stale. An authority
+  // reads runs breaking any of these rules as none at all. An authority that
+  // predates the field ignores it and refuses the count if it holds any
+  // receipt at or past it.
+  repeated ForwardedSeqRun forwarded_above_count = 5;
+}
+
+// An inclusive run of one slot's turn seqs, `first` through `last` — see
+// `FinalizeDropResult.forwarded_above_count`.
+message ForwardedSeqRun {
+  // The lowest seq in the run.
+  uint64 first = 1;
+
+  // The highest seq in the run, never below `first`.
+  uint64 last = 2;
 }

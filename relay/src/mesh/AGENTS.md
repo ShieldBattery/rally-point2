@@ -79,7 +79,8 @@
 
 `cargo test -p rally-point-relay --lib mesh::tests::`. Fixtures in `tests/mod.rs`
 (`control_key`, `register_link_channels`, `test_mesh_state`, `test_maker`,
-`joined_state`, `finalize_fixture`); `test_mesh_state()` is production wiring with
+`joined_state`, `finalize_fixture` and its `FinalizeDrop`/result frame
+builders); `test_mesh_state()` is production wiring with
 a zero drop-unlock floor, so reach registries through it (`mesh.links`,
 `mesh.session.side_channels.chat`) and override a field with `MeshState { links,
 ..test_mesh_state() }` rather than building registries up front. Real connections

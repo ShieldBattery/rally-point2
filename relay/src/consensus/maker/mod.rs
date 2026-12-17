@@ -3,9 +3,10 @@
 //!
 //! The behavior is split across sibling files by concern -- frame observation
 //! and authority handoff, connection epochs, the buffer control law, synced
-//! leaves and departures, session start and shape, the silence watch, the
-//! eviction record both it and the rollback verdicts feed, and the desync hook
-//! -- each contributing its own `impl DecisionMaker` block.
+//! leaves and departures, home-side drop finalization, session start and
+//! shape, the silence watch, the eviction record both it and the rollback
+//! verdicts feed, and the desync hook -- each contributing its own
+//! `impl DecisionMaker` block.
 
 use super::*;
 
@@ -19,6 +20,7 @@ mod connection;
 mod departure;
 mod eviction;
 mod evidence;
+mod finalize;
 mod homing;
 mod leave;
 mod lobby_policy;
@@ -30,8 +32,12 @@ mod sync;
 
 pub use clock::{CLOCK_ANCHOR_QUIET, ClockUpdate};
 pub use connection::MeshRtt;
-pub use departure::{DepartureStamps, FinalizeOutcome, ForwardGateReading, RecordedDeparture};
+pub use departure::{DepartureStamps, RecordedDeparture};
 pub use eviction::{DesyncEviction, EvictionCause};
+pub(in crate::consensus) use finalize::DropSeal;
+#[cfg(test)]
+pub(in crate::consensus) use finalize::FinalizeAttempt;
+pub use finalize::{FinalizeOutcome, ForwardGateReading, MAX_FORWARDED_RUNS, SeqRun};
 pub use silence::SilentSlot;
 
 pub(in crate::consensus) use clock::ClockStart;
@@ -419,14 +425,15 @@ pub struct DecisionMaker {
     /// waits on is stuck on its own downlink or not here at all. Shared with those links, so the
     /// per-packet read takes no lock. Zero until every slot has forwarded a turn.
     pub(in crate::consensus) turns_complete: Arc<AtomicU64>,
-    /// Slots whose drop is being (or has been) home-finalized here: admission
-    /// is refused while a slot is in this set, which is what makes the
-    /// finalization snapshot's ingress cut real. Populated only on the
-    /// slot's home relay. An entry is removed again only when a finalization
-    /// attempt fails to produce a count (so a later reconnect can still
-    /// resume); a successful finalization's decided leave then refuses
-    /// readmission on its own.
-    pub(in crate::consensus) finalizing_drops: HashSet<SlotId>,
+    /// Slots whose drop is being (or has been) home-finalized here, each with
+    /// what stands behind its seal: admission is refused while a slot has an
+    /// entry, which is what makes the finalization snapshot's ingress cut
+    /// real. Populated only on the slot's home relay. An entry with no count
+    /// behind it names the one attempt that installed it, and only that
+    /// attempt stamps a count under it or removes it again when it fails to
+    /// produce one (so a later reconnect can still resume); a counted entry
+    /// stays, and its decided leave then refuses readmission on its own.
+    pub(in crate::consensus) finalizing_drops: HashMap<SlotId, DropSeal>,
     /// Homed slots whose forward-gate cursor cannot be trusted as a total
     /// count of the slot's turns: every home this relay *gained* mid-session
     /// (a rehome moved the slot here), plus every home seeded by a resumed
@@ -597,7 +604,7 @@ impl DecisionMaker {
             clock_start: None,
             hashes: StateHashTracker::default(),
             turns_complete: Arc::default(),
-            finalizing_drops: HashSet::new(),
+            finalizing_drops: HashMap::new(),
             rehomed_homes: HashSet::new(),
             close_reported: false,
             own_relay_id: None,
