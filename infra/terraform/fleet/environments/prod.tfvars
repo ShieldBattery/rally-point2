@@ -50,9 +50,16 @@ region_task_sizes = {
 #   sa-east — the mid-sized step before the largest regions: nearly three
 #        times sg's traffic, and the smallest relay-to-relay share of the
 #        mid-sized regions, so the saving is the easiest to read there.
+#        Its first paced day matched the unpaced baseline for stalls and
+#        drops and sent about 67 fewer bytes per client turn (9% of its bytes).
+#   kr — the largest region by far (about eight times sa-east's traffic and
+#        about half the fleet's internet egress), so most of the saving is
+#        here. Paced on its own, with the remaining regions left unpaced as
+#        the comparison for reading it.
 region_beacon_min_interval_ms = {
   sg      = 150
   sa-east = 150
+  kr      = 150
 }
 
 # UDP/443 beside the primary relay port, for clients whose networks filter UDP
